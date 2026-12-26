@@ -181,20 +181,11 @@ def _returnback_due(d):
             # r45：下发的 end_time 被 _rb_display_end 钳过，与 rt_end_time
             # 恒不相等，不能再当差异信号——改比 rt_end_time 本身（缺失时
             # 仍经 or 兜底检出）。
-            # r46：跨年死锁——上面五个差异条件只看 rt_*/官方键；跨年后镜像
-            # end_time（r45 显示钳制写下的）已过期而 rt_end_time 仍是活的，
-            # 五条件全 False → due=False → settle_returnback_init_now 短路，
-            # 镜像永不刷新，客户端 CheckEventTime 每次登录清
-            # return_back_event，入口永久关闭。镜像过期也算差异；
-            # `mirror and` 让 end_time 缺失或为 0 的老存档不命中，
-            # 避免每次登录都写盘。
-            mirror = _rb_int(info.get("end_time"))
+            # 核对同一份客户端视图，兼顾跨年、跨天及旧档已领列表。
             return (_returnback_event(info) != 1
                     or _returnback_phase(info) != 2
-                    or _rb_int(info.get("start_time")) != start
                     or _rb_int(info.get("rt_end_time")) != end
-                    or "login_day" not in info
-                    or (mirror and mirror <= int(state.now())))
+                    or any(info.get(k) != v for k, v in _rb_official_view(info).items()))
         # 无 rt_start_time：官方导出形状（r37 device_l1.json 实测
         # return_back_event=0）或新存档，都要点亮并初始化（r42 实机修复）。
         return True
@@ -708,12 +699,14 @@ def _rb_active_value_now():
         return 0
 
 
+def _rb_live(info):
+    """关闭活动保留历史，但不能继续累进度或领奖。"""
+    return (isinstance(info, dict) and bool(info.get("rt_start_time"))
+            and _returnback_event(info) == 1 and _returnback_enabled())
+
+
 def _rb_ready():
-    """活动是否已初始化（rt_start_time 存在）；未初始化时端点只回空壳、不写盘。"""
-    try:
-        return bool(_rb_info().get("rt_start_time"))
-    except Exception:                      # noqa: BLE001
-        return False
+    return _rb_live(_rb_info())
 
 
 def _rb_rows(page_id):
@@ -847,10 +840,14 @@ def _rb_grant_package(d, prize_id):
     pkg['furniture'] 的 dorm_with_user_id 回写成刚落库的真实实例 id
     （handlers.py:4671）；回包若是另建的 pkg，客户端拿到的是 0 占位。
     """
-    pkg = _prize_package(prize_id)
-    if not isinstance(pkg, dict):
+    # 回归奖不能用缺列的七列后备投影结清。保留重试资格。
+    pkg = _prize_package(prize_id, require_full=True)
+    if not isinstance(pkg, dict) or not any(v and v != "0" for v in pkg.values()):
         return None
     _grant_package(d, pkg)
+    # 与普通签到一致。通用发包不处理 bp_pay，不能在两处都加。
+    if pkg.get("bp_pay"):
+        state.add_res(d, bp_pay=int(pkg["bp_pay"]))
     return pkg
 
 
@@ -864,6 +861,12 @@ def _rb_resolve_tier(tiers, index):
         if tier[0] == index:
             return tier
     return None
+
+
+def _rb_got_indexes(info, key, tiers):
+    # rt_* 继续按门槛防重。506 的两张列表按 1 起算的 index 查找。
+    got = set(_rb_int_list(info, key))
+    return [i for i, (threshold, _) in enumerate(tiers, 1) if threshold in got]
 
 
 def _rb_official_view(info):
@@ -892,9 +895,11 @@ def _rb_official_view(info):
         "active_value": _rb_int(info.get("rt_active_value")),
         "fund_available": True,
         "login_get_prize_list": _rb_int_list(info, "rt_login_got"),
-        "fund_get_list": _rb_int_list(info, "rt_fund_got"),
+        "invite_user_id": _rb_int(info.get("rt_invite_uid")),
+        "fund_get_list": _rb_got_indexes(info, "rt_fund_got", _rb_fund_tiers()),
         "task_get_prize_list": _rb_int_list(info, "rt_task_got"),
-        "active_get_prize_list": _rb_int_list(info, "rt_task_active_got"),
+        "active_get_prize_list": _rb_got_indexes(info, "rt_task_active_got",
+                                                _rb_task_active_tiers()),
         "task_info": _rb_task_info(info),
         "start_time": start,
         "end_time": _rb_display_end(start, now),
@@ -924,7 +929,7 @@ def _rb_official_sync(info):
 _RB_OFFICIAL_KEYS = ("login_day", "active_value", "fund_available",
                      "login_get_prize_list", "fund_get_list",
                      "task_get_prize_list", "active_get_prize_list",
-                     "task_info", "start_time", "end_time")
+                     "task_info", "invite_user_id", "start_time", "end_time")
 
 
 def _rb_official_snapshot(info):
@@ -943,7 +948,7 @@ def _rb_add_active(info, bonus):
 def _rb_claim_login(d, day):
     """签到领奖（内部，在 state.mutate 里跑）；已领/越界回 None。"""
     info = d.get(RETURNBACK_KEY) if isinstance(d, dict) else None
-    if not isinstance(info, dict) or not info.get("rt_start_time"):
+    if not _rb_live(info):
         return None
     # day 越界闸门：客户端只把 Day2..6 置灰，服务端不校验就能直接请求
     # day=6 领大额奖。天数口径统一走 _rb_login_day（按 rt_start_time 自然日
@@ -969,7 +974,7 @@ def _rb_claim_login(d, day):
 def _rb_claim_task_active(d, index):
     """活跃度档位奖（page2 prize_id 表）。"""
     info = d.get(RETURNBACK_KEY) if isinstance(d, dict) else None
-    if not isinstance(info, dict) or not info.get("rt_start_time"):
+    if not _rb_live(info):
         return None
     tier = _rb_resolve_tier(_rb_task_active_tiers(), index)
     if not tier:
@@ -995,7 +1000,7 @@ def _rb_claim_task(d, day, task_id):
     （page2 return_task 列的 '1:1,2,3;2:4,5,6'）说了算，按 `day` 判会被 dd=0 绕过。
     """
     info = d.get(RETURNBACK_KEY) if isinstance(d, dict) else None
-    if not isinstance(info, dict) or not info.get("rt_start_time"):
+    if not _rb_live(info):
         return None
     row = _rb_task_def(task_id)
     if not row:
@@ -1050,7 +1055,7 @@ def _rb_claim_fund(d, index):
     服务端无法在购买路径上解锁。幂等仍靠 rt_fund_got（已领阈值不再发）。
     """
     info = d.get(RETURNBACK_KEY) if isinstance(d, dict) else None
-    if not isinstance(info, dict) or not info.get("rt_start_time"):
+    if not _rb_live(info):
         return None
     tier = _rb_resolve_tier(_rb_fund_tiers(), index)
     if not tier:
@@ -1077,7 +1082,7 @@ def _rb_claim_avg(d):
     幂等，故收窄为一次。
     """
     info = d.get(RETURNBACK_KEY) if isinstance(d, dict) else None
-    if not isinstance(info, dict) or not info.get("rt_start_time"):
+    if not _rb_live(info):
         return None
     tiers = _rb_plot_tiers()
     if not tiers:
@@ -1110,7 +1115,7 @@ def _rb_claim_invite(d, invite_uid):
     邀请人覆盖掉（r42 评审中危项），（b）_grant_prize 失败时 uid 也已被写脏。
     """
     info = d.get(RETURNBACK_KEY) if isinstance(d, dict) else None
-    if not isinstance(info, dict) or not info.get("rt_start_time"):
+    if not _rb_live(info):
         return None
     if invite_uid <= 0:
         return None
@@ -1130,7 +1135,7 @@ def _rb_claim_invite(d, invite_uid):
 def returnback_record_progress(d, task_id, num=1):
     """给 rt_progress[task_id] 累加计数；未初始化/坏参数回 0 且不建键。"""
     info = d.get(RETURNBACK_KEY) if isinstance(d, dict) else None
-    if not isinstance(info, dict) or not info.get("rt_start_time"):
+    if not _rb_live(info):
         return 0
     try:
         tid = int(task_id)
@@ -1203,20 +1208,7 @@ def returnback_user_info(uid, req):
             out.update(_rb_event_window(None))
             return out
         out = _rb_empty_user_info(uid)
-        out.update({
-            "login_day": _rb_login_day(info),
-            "active_value": _rb_int(info.get("rt_active_value")),
-            # r45 基金免费解锁：客户端只看响应 fund_available，恒 True。
-            "fund_available": True,
-            "invite_user_id": _rb_int(info.get("rt_invite_uid")),
-            "login_get_prize_list": _rb_int_list(info, "rt_login_got"),
-            "fund_get_list": _rb_int_list(info, "rt_fund_got"),
-            "task_get_prize_list": _rb_int_list(info, "rt_task_got"),
-            "active_get_prize_list": _rb_int_list(info,
-                                                  "rt_task_active_got"),
-            "task_info": _rb_task_info(info),
-        })
-        out.update(_rb_event_window(info))
+        out.update(_rb_official_view(info))
         return out
     except Exception:                      # noqa: BLE001
         out = _rb_empty_user_info(uid)
@@ -1224,35 +1216,68 @@ def returnback_user_info(uid, req):
         return out
 
 
+def _rb_pv_number(value, limit=(1 << 63) - 1):
+    """506 的七项都读 Int64。非法计数归零，日期还须能转成 DateTime。"""
+    if type(value) is not int and not (isinstance(value, str) and value.strip().isdecimal()):
+        return 0
+    n = _rb_int(value)
+    return n if 0 < n <= limit else 0
+
+
 @handler("Returnback/getReturnInfo")
 def returnback_get_return_info(uid, req):
-    """回归报告（RequestReturnPVInfo）。
-
-    r47 修订：响应 DTO 的 +0x38 槽是一个 long（Unix 秒），客户端经
-    Data::ConvertDataTime（0x21a6624，new DateTime(1970,1,1)+AddSeconds）转
-    DateTime 后同时供给 PV 文案 {0}=年/{1}=月/{2}=日 三个序号；该字段 C#
-    字段名按 ReturnPVInfo 推断为 login_time（metadata 里唯一带该字段的类；
-    响应解析方法体加密、键名静态不可读，键名是推断值）。语义=最后一次登录
-    时间（PlayerRecallCtrl::get_textLastLoadingTime，symmap 0x2e08650），不是
-    账号创建时间。取 L1 user_info.last_login_time（官方存档键，本档实测
-    "1790478204"）。
-
-    兼容口径（r47 门回归定案）：L1 无 last_login_time（缺键/坏值/0）时回
-    **旧最小壳 {"process": {}}**——DTO 缺键与显式 0 对客户端等效（字段缺省
-    0 → ConvertDataTime(0) = 1970-01-01），r37 回归断言「无数据=最小壳」
-    原样保留；有值才带 login_time 键。'process' 键恒保留（别处可能读）。
-    数字幕槽（+0x40 战斗/+0x48 击敌/+0x50 枪娘/+0x60 铁血/+0x68 誓约）缺键
-    实测不崩（旧 {"process":{}} 客户端只显示 1970 不崩），保持缺省。
-    """
-    ts = 0
+    """506 RequestReturnPVInfo 逐个读顶层键。诊断模式由网关在 dispatch 前处理。"""
     try:
-        ts = int((state.load().get("user_info") or {}).get(
-            "last_login_time") or 0)
-    except Exception:                      # noqa: BLE001
-        ts = 0
-    if not ts:
-        return {"process": {}}
-    return {"process": {}, "login_time": ts}
+        d = state.load()
+    except (OSError, ValueError):
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+
+    def rows(key):
+        value = d.get(key)
+        return value if isinstance(value, list) else []
+
+    u = d.get("user_info")
+    u = u if isinstance(u, dict) else {}
+    progress = d.get("achievement_progress")
+    progress = progress if isinstance(progress, dict) else {}
+    num = _rb_pv_number
+
+    # counter 含胜负，历史档缺列时至少有 win_counter。成就与关卡重叠，不相加。
+    battles = sum(max(num(r.get("counter")), num(r.get("win_counter")))
+                  for r in rows("mission_with_user_info") if isinstance(r, dict))
+    settled = num(progress.get("mission_win")) + num(progress.get("mission_lose"))
+
+    # 图鉴保留已退役模板，补上旧档未入图鉴的现役人形，不回写存档。
+    collected = {num(x) for x in str(u.get("gun_collect") or "").split(",")}
+    templates = {r[0] for r in _stc_zip_rows(5005) if r}
+    bonds = []
+    for gun in rows("gun_with_user_info"):
+        if not isinstance(gun, dict):
+            continue
+        gid = num(gun.get("gun_id"))
+        if not gid or (templates and gid not in templates):
+            continue
+        collected.add(gid)
+        # 只统计普通人形实例。Wife 在 listGunInfo 按模板 ID 查找，铁血另有图鉴。
+        if num(gun.get("soul_bond")) == 1:
+            when = num(gun.get("soul_bond_time"))
+            instance = num(gun.get("id"))
+            bonds.append((not when, when, not instance, instance, gid))
+    if templates:
+        collected.intersection_update(templates)
+    captured = {num(x) for x in rows("sangvis_capture_collect_info")}
+    return {
+        "first_login": num(u.get("reg_time"), 253402300799)
+                       or num(u.get("last_login_time"), 253402300799),
+        "battle_num": num(max(battles, settled)),
+        "kill_num": num(progress.get("enemy_die")),
+        "gun_num": len(collected - {0}),
+        "soul_bond_gun": min(bonds)[-1] if bonds and templates else 0,
+        "sangvis_num": len(captured - {0}),
+        "soul_bond_num": len(bonds),
+    }
 
 
 @handler("Returnback/getAttendancePrize")

@@ -50,6 +50,22 @@ def handler(name):
 def dispatch(key, uid, req):
     """按 "Ctl/Act" 找 handler；未知端点返回 None。"""
     fn = HANDLERS.get(key)
+    if key in {"Gun/teamGun", "Gun/teamGuns", "Gun/exchangeTeam", "Gun/applyShareTeam",
+               "Gun/presetToTeam", "Equip/gunEquip", "Gun/combineGun", "Commander/changeGender"}:
+        # 编队等接口成功回 []，成就系统的 dict 后置钩子不处理。锁内保留短暂的达成态。
+        from .quest import _career_snapshot
+        with state._lock:
+            gender = state.ui(state.load()).get("gender") if key == "Commander/changeGender" else None
+            result = fn(uid, req)
+            if result == []:
+                event = None
+                if key == "Gun/combineGun":
+                    event = "combine_gun"
+                elif (key == "Commander/changeGender" and str(gender) in ("0", "1")
+                      and str(state.ui(state.load()).get("gender")) != str(gender)):
+                    event = "change_gender"
+                _career_snapshot(event)
+            return result
     return fn(uid, req) if fn else None
 
 
@@ -240,18 +256,64 @@ def ui():
     return l1()["user_info"]
 
 
-def mails_content():
+def _career_mail_open(mail, now):
+    return (str(mail.get("if_received", 0)) == "0"
+            and 0 <= _career_int(mail.get("start_time", 0), -1) <= now
+            <= _career_int(mail.get("end_time", 2147483647), -1))
+
+
+def _client_mails(mails, d=None):
+    """主线、七日补给和生涯都按邮件存在性判可领。已领原件只留在存档。"""
+    result, seen = [], set()
+    for m in mails:
+        if not isinstance(m, dict):
+            continue
+        kind = str(m.get("type"))
+        if str(m.get("if_received")) == "1" and (
+                kind in ("10", "14") or str(m.get("remark")).startswith("local_main_")):
+            continue
+        if kind == "21":
+            if d is None:
+                d = state.load()
+            book = d.get("_career_quests", {})
+            key = str(m.get("sub_id"))
+            now = state.now()
+            if (key in book.get("paid", {}) or key not in book.get("done", {})
+                    or book.get("mail_id", {}).get(key) != _mi_int(m, "id")
+                    or ("21", key) in seen or not _career_mail_open(m, now)):
+                continue
+            seen.add(("21", key))
+        if kind == "14":
+            day = _mi_int(m, "sub_id")
+            now = state.now()
+            if day in seen or not _mi_int(m, "start_time") <= now <= _mi_int(m, "end_time", now):
+                continue
+            seen.add(day)
+        result.append(m)
+    return result
+
+
+def mails_content(*, for_update=False):
     """邮件列表（content/player/mail.json，mtime 热加载）。行 schema 见
     samples 里 Index/home 的 index_getmaillist。文件缺失回空表。"""
     try:
         with _lock:
-            mtime = os.path.getmtime(MAIL_FILE)
+            try:
+                mtime = os.path.getmtime(MAIL_FILE)
+            except FileNotFoundError:
+                if not for_update:
+                    return []
+                # 存档契约允许缺失 mail.json。首次发奖时创建可供 _save_mails 写回的列表。
+                _cache["mails"] = (None, [])
+                return _cache["mails"][1]
             rec = _cache.get("mails")
             if not rec or rec[0] != mtime:
                 with open(MAIL_FILE, encoding="utf-8") as f:
                     _cache["mails"] = (mtime, json.load(f))
             return _cache["mails"][1]
     except OSError:
+        if for_update:
+            raise
         return []
 
 
@@ -340,6 +402,57 @@ def _merge_package(dst, src):
     return dst
 
 
+def add_commander_experience(d, amount):
+    """把指挥官经验加到官方字段 experience，并按低等级官方阈值同步 lv。
+
+    客户端 GameData::ExpToLevel 用 experience 计算显示等级，不读
+    user_info.lv。历史实现把奖励的 user_exp 错写到 user_info.user_exp，
+    造成奖励领取后经验没涨、等级闸门（如“指挥官3级后解锁”）一直锁着。
+    高等级段改用客户端计算即可，这里不拿近似公式覆盖已高于25的 lv。
+    """
+    try:
+        gain = int(amount or 0)
+    except (TypeError, ValueError):
+        return 0
+    if gain <= 0:
+        return 0
+    u = state.ui(d)
+    total = max(0, int(u.get("experience") or 0)) + gain
+    u["experience"] = str(total)
+    # lv<=25: 升到下一级需要 100*当前等级经验（累计）。
+    lv, used = 1, 0
+    while lv < 25 and total >= used + 100 * lv:
+        used += 100 * lv
+        lv += 1
+    if lv <= 25 and total < used + 100 * lv:
+        # 只在低等级区间内由本函数负责 lv，高等级账号保持既有服务端值。
+        try:
+            if int(u.get("lv") or 1) <= 25:
+                u["lv"] = str(lv)
+        except (TypeError, ValueError):
+            u["lv"] = str(lv)
+    return gain
+
+
+def migrate_buggy_commander_experience(d):
+    """一次性修正旧版本误写的 user_info.user_exp → experience。
+
+    仅迁移服务端自己曾经写出的伪字段，不触碰任何 achievement/guide 值。
+    返回 True 表示发生了迁移（调用方负责保存）。
+    """
+    u = state.ui(d)
+    if "user_exp" not in u:
+        return False
+    raw = u.pop("user_exp", None)
+    try:
+        v = int(raw or 0)
+    except (TypeError, ValueError):
+        v = 0
+    if v > 0:
+        add_commander_experience(d, v)
+    return True
+
+
 def _grant_package(d, pkg):
     """把 package 落账：四资源走 add_wallet（explore_info 钱包锚），gem/core/
     user_exp 落 user_info，道具/枪/家具按 id 建行，制服落 commander_uniform_info。
@@ -354,17 +467,22 @@ def _grant_package(d, pkg):
     wallet = {k: int(pkg.get(k) or 0) for k in state.WALLET_KEYS}
     if any(wallet.values()):
         state.add_wallet(d, **{k: v for k, v in wallet.items() if v})
-    for k in ("gem", "core", "gem_pay", "user_exp"):
+    for k in ("gem", "core", "gem_pay"):
         v = int(pkg.get(k) or 0)
         if v:
             state.add_res(d, **{k: v})
+    # user_exp 是“指挥官经验”，官方实际入账字段是 experience；
+    # user_info.user_exp 不是合法字段，写它客户端重登会丢失奖励经验。
+    _exp_gain = int(pkg.get("user_exp") or 0)
+    if _exp_gain:
+        add_commander_experience(d, _exp_gain)
     # coins 是"币种id-数量"（5079 col16，如 "1-100,2-3,3-50"）：1/2/3 =
     # user_info.coin1/2/3（与 _grant_mail_inner 同口径），其余 id 当道具发。
     for cid, cnt in _item_chunks(pkg.get("coins")):
         if cid in (1, 2, 3):
             state.add_wallet(d, **{"coin%d" % cid: cnt})
         elif cid:
-            state.add_item(d, cid, cnt)
+            state.add_item(d, cid, cnt, source="coins")
     for iid, cnt in _item_chunks(pkg.get("item_ids")):
         state.add_item(d, iid, cnt)
     # gift（5079 col14，如 "204-1"）= 礼物，落 gift_with_user_info（与兵棋
@@ -435,7 +553,7 @@ def _grant_package(d, pkg):
     return pkg
 
 
-def _prize_package(prize_id):
+def _prize_package(prize_id, *, require_full=False):
     """5079 奖品行 → Package 形状。
 
     优先用 prize_all 全列行（键集 = 官方 ex_prize 样本 17 键 + 制服旁路）；
@@ -456,6 +574,9 @@ def _prize_package(prize_id):
     """
     p = _package()
     row = _prize_all_row(prize_id)
+    if require_full and (not isinstance(row, dict)
+                         or any(k not in row for k in _PKG_KEYS)):
+        return None
     if isinstance(row, dict):
         for k in ("user_exp", "mp", "ammo", "mre", "part", "core", "gem",
                   "gem_pay", "bp_pay"):
@@ -644,6 +765,29 @@ def _quest_ensure_period(d, now=None):
     return rec, day_ok, week_ok
 
 
+def _rb_tick(d, *keys, n=1):
+    """在同一业务写入中累计永久生涯和 5205。只有后者受回归期限制。"""
+    from .quest import _career_tick
+    _career_tick(d, keys, int(n))
+    info = d.get("returnback_event_info")
+    if not isinstance(info, dict) or not info.get("rt_start_time") or int(n) <= 0:
+        return
+    from .activity import _rb_int, returnback_record_progress
+    progress = info.get("rt_progress")
+    if not isinstance(progress, dict):
+        progress = {}
+    types = set(keys)
+    if "eat" in types:
+        types.add("eat_gun")
+    for row in _stc_zip_rows("5205"):
+        if not isinstance(row, dict) or row.get("type") not in types:
+            continue
+        tid = _rb_int(row.get("id"))
+        left = _rb_int(row.get("count")) - _rb_int(progress.get(str(tid)))
+        if left > 0:
+            returnback_record_progress(d, tid, min(left, int(n)))
+
+
 def _quest_tick(d, *keys, n=1):
     """在 l1 的 quest_progress 里给若干 type 键 +n（daily 与 weekly 同加）。
 
@@ -667,6 +811,7 @@ def _quest_tick(d, *keys, n=1):
                 cur = 0
             b[key] = cur + int(n)
         hit.append(key)
+    _rb_tick(d, *hit, n=n)
     return hit
 
 
@@ -857,51 +1002,181 @@ def _fi_int(value, default=0):
         return default
 
 
-def _grant_prize(d, prize_id, num=1):
-    """按奖池表 5079 发一个奖包（资源 / 枪 / 道具）。返回发放清单。
+def _prize_for_grant(prize_id, num=1):
+    """可直接发放的完整 5079 奖包。份数作用于每列，选择池不能当固定奖发。"""
+    pkg = _prize_package(prize_id, require_full=True)
+    if not pkg or num < 1:
+        return None
+    row = _prize_all_row(prize_id)
+    if str(row.get("gun_id") or "0") != "0" and not pkg["gun_id"]:
+        return None
+    if row.get("vehicle_component") or pkg["chip"]:
+        # 组件要按 5218 建行，另由礼盒路径解析。不能把未落账的列算作成功。
+        return None
+    if any(not re.fullmatch(r"[1-9][0-9]*(?:-[0-9]+){0,3}", entry)
+           for entry in pkg["fairy_ids"]):
+        return None
+    pkg["chip"] = []
+    for k in ("user_exp", "mp", "ammo", "mre", "part", "core", "gem", "gem_pay", "bp_pay"):
+        if not str(row.get(k, 0)).isdigit():
+            return None
+        pkg[k] *= num
+    for k in ("item_ids", "gift", "coins"):
+        if not pkg[k]:
+            continue
+        parts = _item_chunks(pkg[k])
+        if (len(parts) != len(pkg[k].replace("|", ",").split(","))
+                or any(i <= 0 or n <= 0 for i, n in parts)):
+            return None
+        pkg[k] = ",".join("%d-%d" % (i, n * num) for i, n in parts)
+    for k in ("gun_id", "equip_ids", "furniture", "fairy_ids"):
+        pkg[k] *= num
+    if pkg["sangvis"]:
+        ids = _int_csv(pkg["sangvis"])
+        if not ids or len(ids) != len(pkg["sangvis"].split(",")):
+            return None
+        pkg["sangvis"] = ",".join(map(str, ids * num))
+    return pkg if any(pkg.values()) else None
 
-    前线协议奖励轨（5187 的配发表）给的就是这类 prize id（如 110014 → 601×2），
-    商城商品的 prize_id 也走这里。
-    """
-    got = []
+
+def _career_grant(d, prizes):
+    """按完整 5079 行预检整批。调用方只在全部资产和 506 投影成功后提交副本。"""
+    from .shop import _grant_present
+    from .train import _equip_roll_spec
+
+    def entries(raw, pattern):
+        if raw in ("", 0, "0"):
+            return []
+        parts = str(raw).split(",")
+        if not all(re.fullmatch(pattern, s) for s in parts):
+            raise ValueError("invalid prize parameter")
+        return parts
+
+    scalar = ("user_exp", "mp", "ammo", "mre", "part", "gem", "core", "gem_pay", "bp_pay")
+    pairs = {k: {} for k in ("item_ids", "gift", "coins")}
+    specs = {"gun_id": (5005, r"[1-9][0-9]*(?:-[1-9][0-9]*-[1-5]-[0-9]+-[0-9]+)?"),
+             "equip_ids": (5038, r"[1-9][0-9]*(?:-[0-9]+)?"),
+             "fairy_ids": (5115, r"[1-9][0-9]*(?:-[0-9]+){0,3}"),
+             "sangvis": (5094, r"[1-9][0-9]*"), "commander_uniform": (5083, r"[1-9][0-9]*")}
+    parsed = {k: [] for k in specs}
+    known = {}
+    allowed = set(scalar) | set(pairs) | set(specs) | {"id", "name", "content", "icon"}
+    pkg = _package(gem_pay=0)
+    for pid in prizes:
+        row = _prize_all_row(pid)
+        if not row or row["id"] != pid or any(v not in ("", "0", 0)
+                                              for k, v in row.items() if k not in allowed):
+            raise ValueError("unsupported career prize")
+        if not any(row[k] not in ("", "0", 0) for k in (*scalar, *pairs, *specs)):
+            raise ValueError("empty career prize")
+        for k in scalar:
+            if not re.fullmatch(r"[0-9]+", str(row[k])):
+                raise ValueError("invalid prize amount")
+            pkg[k] += int(row[k])
+        for k, amounts in pairs.items():
+            for part in entries(row[k], r"[1-9][0-9]*-[1-9][0-9]*"):
+                i, n = map(int, part.split("-"))
+                amounts[i] = amounts.get(i, 0) + n
+        for k, (table, pattern) in specs.items():
+            for part in entries(row[k], pattern):
+                args = tuple(map(int, part.split("-")))
+                if table not in known:
+                    known[table] = {r[0] for r in _stc_zip_rows(table)}
+                if args[0] not in known[table]:
+                    raise ValueError("unknown career reward")
+                parsed[k].append(args)
+
+    for k, amounts in pairs.items():
+        pkg[k] = ",".join("%d-%d" % pair for pair in amounts.items())
+    guns, eqs = parsed["gun_id"], parsed["equip_ids"]
+    if any(len(a) > 1 and (a[1] > 100 or not 1 <= a[3] <= 10 or a[4] > 10) for a in guns):
+        raise ValueError("invalid gun reward")
+    if any(len(a) > 1 and a[1] > 10000 for a in eqs):
+        raise ValueError("invalid equip reward")
+    if any((len(a) >= 3 and not 1 <= a[2] <= FAIRY_LV_MAX) or
+           (len(a) == 4 and not 1 <= a[3] <= 10) for a in parsed["fairy_ids"]):
+        raise ValueError("invalid fairy reward")
+    pkg["gun_id"] = [a[0] for a in guns]
+    pkg["equip_ids"] = [a[0] for a in eqs]
+    pkg["fairy_ids"] = ["-".join(map(str, a)) for a in parsed["fairy_ids"]]
+    pkg["sangvis"] = ",".join(str(a[0]) for a in parsed["sangvis"])
+    owned = {int(r["commander_uniform_id"]) for r in d.get("commander_uniform_info", [])}
+    pkg["commander_uniform"] = [{"commander_uniform_id": a[0]}
+                                for a in parsed["commander_uniform"] if a[0] not in owned]
+    if not any(pkg.values()):
+        raise ValueError("no new assets")
+    # 两个旧构造器遇到错误容器会清空旧表，必须在发奖前拦截。
+    for k, field in (("equip_ids", "equip_with_user_info"), ("fairy_ids", "fairy_with_user_info")):
+        if pkg[k] and not isinstance(d.get(field, {}), dict):
+            raise ValueError("invalid inventory")
+    _grant_present(d, pkg)
+    if guns:
+        steps = {int(r["lv"]): int(r["exp"]) for r in _stc_rows("gun_exp_info")}
+        for args, out, gun in zip(guns, pkg["guns"], d["gun_with_user_info"][-len(guns):], strict=True):
+            if len(args) == 1:
+                continue
+            _, level, links, skill1, skill2 = args
+            xp = sum(steps[i] for i in range(1, level))
+            gun.update(gun_level=str(level), gun_exp=str(xp), number=str(links),
+                       skill1=str(skill1), skill2=str(skill2))
+            gun["life"] = str(_gun_max_hp(gun))
+            out.update(gun_level=level, gun_exp=xp, number=links, skill1=skill1,
+                       skill2=skill2, life=int(gun["life"]))
+    for args, out in zip(eqs, pkg.get("equips", []), strict=True):
+        if len(args) == 2:
+            # 5038 的属性按万分比校准。14 的 max_level=0，10000 不能当作强化经验。
+            eq = d["equip_with_user_info"][str(out["id"])]
+            for k, (lo, hi) in _equip_roll_spec(args[0]).items():
+                if hi > lo:
+                    eq[k] = str(args[1])
+                    out[k] = args[1]
+    for args, out in zip(parsed["fairy_ids"], pkg.get("fairys", []), strict=True):
+        fairy = d["fairy_with_user_info"][str(out["fairy_with_user_id"])]
+        out.update(fairy_lv=int(fairy["fairy_lv"]), skill_lv=int(fairy["skill_lv"]))
+        if len(args) == 4 and out["skill_lv"] != args[3]:
+            raise ValueError("incomplete fairy reward")
+    return pkg
+
+
+def _grant_prize_assets(d, pkg):
+    """只在直接发奖路径补齐通用 _grant_package 未处理的列。"""
+    _grant_package(d, pkg)
+    if pkg.get("bp_pay"):
+        state.add_res(d, bp_pay=pkg["bp_pay"])
+    if pkg.get("sangvis"):
+        from .activity import _new_sangvis_row
+        own = d.setdefault("sangvis_with_user_info", [])
+        coll = d.setdefault("sangvis_capture_collect_info", [])
+        made = []
+        for sid in _int_csv(pkg["sangvis"]):
+            unit = _new_sangvis_row(d, sid)
+            own.append(unit)
+            made.append(unit)
+            if str(sid) not in coll:
+                coll.append(str(sid))
+        pkg["sangvis_list"] = made
+    return pkg
+
+
+def _grant_prize(d, prize_id, num=1):
+    """一次发齐全列，保留商城、灰域和内核商店使用的发放清单格式。"""
     pid = str(prize_id or "0")
-    if pid in ("", "0"):
-        return got
-    row = prize_rows().get(pid)
-    if not row:
+    if pid == "0":
+        return []
+    pkg = _prize_for_grant(pid, num)
+    if not pkg:
         return [{"prize_missing": pid}]
-    _, pmp, pammo, pmre, ppart, gun, items = row
-    pres = {}
-    for k, v in (("mp", pmp), ("ammo", pammo), ("mre", pmre), ("part", ppart)):
-        if int(v or 0):
-            pres[k] = int(v) * num
-    if pres:
-        state.add_wallet(d, **pres)
-        got.append(pres)
-    gun = str(gun or "").strip()
-    if gun:
-        # 枪列可能是多值选择池（如 1952 = "163,282,46,348,347"，自选盒无
-        # 选择时的兜底）——只发第一个，保证不炸；正常自选走不到这里。
-        first = gun.split(",")[0].strip()
-        if first.isdigit() and int(first) > 0:
-            for _ in range(num):
-                d.setdefault("gun_with_user_info", []).append(
-                    _new_gun_row(d, int(first)))
-                _gun_collect_add(d, int(first))
-            got.append({"gun": int(first), "num": num})
-    for iid, cnt in _item_chunks(items):
-        state.add_item(d, iid, cnt * num)
-        got.append({"item": iid, "num": cnt * num})
-    if not got:
-        # prize_info 是 7 列投影；110001（BP 45 期首格）等行的 gift/coins
-        # 只在 prize_all 全列里。7 列路径空手时回退全列，避免
-        # Battlepass/getBonus 回 {"bonus":{"1":[]}} 让客户端
-        # RequestGetBonus 抛 ArgumentOutOfRangeException（2026-10-26 实机）。
-        pkg = _prize_package(pid)
-        if any(pkg.get(k) for k in _PKG_KEYS):
-            _grant_package(d, pkg)
-            got.append({"package": pid})
-    return got
+    _grant_prize_assets(d, pkg)
+    got = []
+    res = {k: pkg[k] for k in state.WALLET_KEYS if pkg[k]}
+    if res:
+        got.append(res)
+    if pkg["gun_id"]:
+        got.append({"gun": pkg["gun_id"][0], "num": num})
+    for key, kind in (("item_ids", "item"), ("gift", "gift")):
+        for iid, cnt in _item_chunks(pkg[key]):
+            got.append({kind: iid, "num": cnt})
+    return got or [{"package": pid}]
 
 
 def _gun_collect_add(d, gun_id):
@@ -980,7 +1255,7 @@ def _gun_exp_limit(tier, cap_lv):
     return GUN_EAT_MAX_EXP
 
 
-def _advance_gun_exp(gun, gained):
+def _advance_gun_exp(gun, gained, d=None):
     """Apply actual XP credit once, respecting MOD caps without trimming legacy XP."""
     from .battle_settle import _gun_level_by_exp, _gun_level_cap
     old = _mi_int(gun, "gun_exp")
@@ -999,6 +1274,8 @@ def _advance_gun_exp(gun, gained):
         old_max = _gun_max_hp(gun)
         gun["gun_level"] = str(lv)
         _adjust_gun_hp(gun, old_max)
+        if d is not None:
+            _rb_tick(d, "gun_level_up_count", n=lv - prev)
     return credited
 
 

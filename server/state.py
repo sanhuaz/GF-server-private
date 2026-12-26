@@ -146,20 +146,24 @@ def add_wallet(d, **kv):
             ex[k] = str(eb + delta)
 
 
-def add_item(d, item_id, num):
-    """道具增减；num>0 时没有则新建。"""
+def add_item(d, item_id, num, *, source="item_ids"):
+    """道具增减。进阶卡与协议积分共用调用方的同一次 mutate。"""
     items = d.setdefault("item_with_user_info", [])
     iid = str(item_id)
     for it in items:
         if str(it.get("item_id")) == iid:
             it["number"] = str(int(it.get("number") or 0) + int(num))
-            return it
-    if num > 0:
+            break
+    else:
+        if num <= 0:
+            return None
         it = {"id": str(9000000 + len(items)), "item_id": iid,
               "number": str(num), "last_recover_time": "0"}
         items.append(it)
-        return it
-    return None
+    if iid == "10606" and source == "item_ids" and int(num) > 0:
+        from handlers_impl.shop import _bp_add_pt
+        _bp_add_pt(d, int(num))
+    return it
 
 
 def add_skin(d, skin_id):

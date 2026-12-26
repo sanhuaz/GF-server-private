@@ -436,10 +436,8 @@ def test_skin_dup():
                                gifts=gifts),
                     lambda mem: with_choices(fake, lambda: run(mem)))
         res, d = out["res"], out["d"]
-        check(res["decompose"] == [{
-            "cosmetic_item": sid,
-            "decompose_list": [{"gift_id": sid, "num": 1}]}],
-            "重复皮肤 decompose=%r" % (res["decompose"],))
+        check(res["decompose"] == res["cosmetic_item"] == res["decompose_list"] == [],
+              "重复皮肤不能再向头像回调发送皮肤 ID")
         check(res["cosmetic"] == [],
               "重复皮肤不应进 cosmetic: %r" % (res["cosmetic"],))
         check(len(res["furniture"]) == 1,
@@ -734,7 +732,7 @@ def client_decompose_counts(decompose):
 
 
 def test_multi_dup_decompose():
-    """多只重复皮肤：decompose 必须 D×D 对角矩阵，客户端模拟不越界。"""
+    """多只重复皮肤只走奖品行，客户端与服务端赠礼一致。"""
     newest = pool_years_and_prizes()[0]
     native = native_skins_by_year().get(newest, set())
     pools, prizes = H._gasha_pools()
@@ -794,25 +792,16 @@ def test_multi_dup_decompose():
           "十连 furtiture 行数=%d" % len(res["furniture"]))
     check(res["cosmetic"] == [],
           "cosmetic 必须为空: %r" % (res["cosmetic"],))
-    check(len(res["decompose"]) == 2,
-          "decompose 行数=%d（应 2：A/B 两只重复皮肤各一行）"
-          % len(res["decompose"]))
-    want_nums = {sid_a: [2, 0], sid_b: [0, 1]}
-    for i, row in enumerate(res["decompose"]):
-        sid = int(row["cosmetic_item"])
-        lst = row["decompose_list"]
-        check(len(lst) == 2,
-              "decompose[%d].decompose_list 长度=%d（应 2）"
-              % (i, len(lst)))
-        got_nums = [int(e["num"]) for e in lst]
-        check(got_nums == want_nums[sid],
-              "decompose[%d](%s).nums=%r（应 %r）"
-              % (i, sid, got_nums, want_nums[sid]))
-        got_gids = [int(e["gift_id"]) for e in lst]
-        check(got_gids == [sid_a, sid_b],
-              "decompose[%d].gift_ids=%r（应 %r）"
-              % (i, got_gids, [sid_a, sid_b]))
+    # GetReward 按奖品行各发一次礼物，不能再通过头像回调重复发放。
+    check(res["decompose"] == res["cosmetic_item"] == res["decompose_list"] == [],
+          "重复皮肤不应触发头像回调")
     counts = client_decompose_counts(res["decompose"])
+    by_id = {p["id"]: p["item_id"] for p in skin_prizes}
+    for row in res["furniture"]:
+        if row["id"] in by_id:
+            check(row["decompose"] == 1 and row["decompose_list"] == [], "重复标记异常")
+            sid = int(by_id[row["id"]])
+            counts[sid] = counts.get(sid, 0) + 1
     check(counts == {sid_a: 2, sid_b: 1},
           "客户端模拟礼物计数=%r（应 %r）"
           % (counts, {sid_a: 2, sid_b: 1}))
@@ -827,12 +816,12 @@ def test_multi_dup_decompose():
     check(item_num(d, 41) == 900 and item_num(d, 42) == 11,
           "扣费/券异常: 采购币=%d 券=%d"
           % (item_num(d, 41), item_num(d, 42)))
-    return ("3 次重复皮肤（A×2 / B×1）→ 2×2 对角矩阵；"
-            "客户端模拟无越界；A×2/B×1 礼物计数正确")
+    return ("3 次重复皮肤（A×2 / B×1），无头像回调，"
+            "客户端与服务端赠礼一致")
 
 
 def test_eleven_dup_decompose():
-    """实机 v2 形态：11 次重复皮肤 → 11×11 对角矩阵，客户端模拟不越界。"""
+    """十连全重复，每只只发一件礼物。"""
     newest = pool_years_and_prizes()[0]
     native = native_skins_by_year().get(newest, set())
     pools, prizes = H._gasha_pools()
@@ -865,21 +854,10 @@ def test_eleven_dup_decompose():
     check(calls["i"] == 11, "十连抽取次数=%d" % calls["i"])
     check(len(res["furniture"]) == 11,
           "furtiture 行数=%d" % len(res["furniture"]))
-    check(len(res["decompose"]) == 1,
-          "decompose 行数=%d（应 1：同一皮肤只占一行）"
-          % len(res["decompose"]))
-    row = res["decompose"][0]
-    check(int(row["cosmetic_item"]) == sid,
-          "cosmetic_item=%r（应 %r）" % (row["cosmetic_item"], sid))
-    check(len(row["decompose_list"]) == 1,
-          "decompose_list 长度=%d（应 1）" % len(row["decompose_list"]))
-    check(int(row["decompose_list"][0]["gift_id"]) == sid
-          and int(row["decompose_list"][0]["num"]) == 11,
-          "decompose_list[0]=%r（应 gift_id=%r num=11）"
-          % (row["decompose_list"][0], sid))
-    counts = client_decompose_counts(res["decompose"])
-    check(counts == {sid: 11},
-          "客户端模拟礼物计数=%r（应 %r）" % (counts, {sid: 11}))
+    check(res["decompose"] == res["cosmetic_item"] == res["decompose_list"] == [],
+          "重复皮肤不应触发头像回调")
+    check(all(r["id"] == skin_p["id"] and r["decompose"] == 1 and r["decompose_list"] == []
+              for r in res["furniture"]), "11 行皮肤奖品应各分解一次")
     grows = {str(r.get("item_id")): r.get("number")
              for r in (d.get("gift_with_user_info") or [])}
     check(grows.get(str(sid)) == "11",
@@ -891,7 +869,7 @@ def test_eleven_dup_decompose():
     check(item_num(d, 41) == 900 and item_num(d, 42) == 11,
           "扣费/券异常: 采购币=%d 券=%d"
           % (item_num(d, 41), item_num(d, 42)))
-    return "11 次重复同一皮肤 → 1 行（num=11）；客户端模拟无越界；gift×11"
+    return "11 次重复同一皮肤，奖品逐行分解，gift×11"
 
 
 TESTS = (
@@ -911,9 +889,9 @@ TESTS = (
     ("10 handlerse._POOL_NATIVE_SKINS 非空且与年份自身皮肤一致",
      test_facade_cache),
     ("11 重置 _GASHA_LOWSTAR_LOGGED 后低星日志重臂", test_lowstar_rearm),
-    ("12 多只重复皮肤 decompose 对角矩阵（客户端模拟不越界）",
+    ("12 多只重复皮肤按奖品行分解，无头像回调",
      test_multi_dup_decompose),
-    ("13 实机 v2 形态：11 次重复同一皮肤（1 行 num=11，客户端模拟不越界）",
+    ("13 11 次重复同一皮肤，赠礼 11 件",
      test_eleven_dup_decompose),
 )
 

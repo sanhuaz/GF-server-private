@@ -4,16 +4,18 @@ import math
 import os
 import random
 import re
+import struct
 import time
 
 import state
+from .common import _rb_tick
 
 from .common import l1, stc, handler, ui, _cache, _lock, _item_chunks, _ensure_plain_ack, _stc_rows, _stc_zip_rows, _package, _grant_package, _prize_package, _merge_package, _game_config_str, _game_config_int, _quest_tick, BP_PRICE_FILE, BP_REWARD_FILE, BP_UNLOCK_ITEM, MAX_COST_FILE, PRODUCTS_FILE, STC_DIR
 from .common import (
     _PKG_KEYS, MALL_SAMPLE_FILE, MALL_KEEP_TOKEN_FILE, MALL_AB_FILE,
-    MALL_GEM_TARGET_CLS, PRIZE_FILE, _new_gun_row,
-    _gun_collect_add, _int_csv, _uniform_ids,
-    _item_num, _grant_prize,
+    MALL_GEM_TARGET_CLS, PRIZE_FILE, _prize_for_grant, _grant_prize_assets,
+    _int_csv, _uniform_ids,
+    _item_num, _grant_prize, _prize_all_row,
 )
 
 
@@ -566,26 +568,29 @@ def _grant_good(d, good, num):
     return got
 
 
+def _positive_count(value):
+    if not re.fullmatch(r"[1-9][0-9]*", str(value)):
+        raise ValueError("positive integer required")
+    return int(value)
+
+
 @handler("Mall/gemToGiftbag")
 def mall_gem_to_giftbag(uid, req):
     """钻石购买商品（客户端 MallGoodController.BuyGiftbag → Mall/gemToGiftbag）。
 
     请求 {"mall_id": N, "num": M}（2026-10-08 实机实抓）。
-    响应形状（MallGood::RequestBuyGoodHandle 反汇编）：`status==1` 才算成功，
-    客户端随后按 `prize` 数组逐件 Package.GetPackage(prize[i]) 展示奖励，并
-    **本地扣钻石**（UserInfo.set_gem(gem - GetBatchGemPrice(num))）——所以服务端
-    必须同步扣账，否则重登就回涨。status != 1 时客户端弹「订单信息异常」并
-    重启客户端（实测），所以余额不足等情况一律回 status=0。
+    status==1 时客户端按商品的 Package 本地发奖，再扣钻石或代币。
+    不填 prize：它按 num 逐项读取对象，误传 [prize_id] 会在扣款前抛错。
+    仅用 gf_gun_add_list 将本次新建的实例交给 3060 在原回调后补入名单。
 
     num>1 的批量折扣（GetBatchGemPrice）未复刻：本服商品 discount=1.00，
     num=1 时与客户端算法同值。
     """
     mid = str(req.get("mall_id") or "")
     try:
-        num = int(req.get("num") or 1)
-    except (TypeError, ValueError):
-        num = 1
-    num = max(1, num)
+        num = _positive_count(req.get("num", 1))
+    except ValueError:
+        return {"status": 0}
     good = None
     is_event_token_good = False
     try:
@@ -613,43 +618,47 @@ def mall_gem_to_giftbag(uid, req):
         except ValueError:
             return {"status": 0}
 
-        def apply_token(d):
-            if cost_total > 0 and _item_num(d, cost_item_id) < cost_total:
-                return None
-            if cost_total > 0:
-                state.add_item(d, cost_item_id, -cost_total)
-            return _grant_good(d, good, num)
+        label = "Mall/gemToGiftbag token id=%s" % mid
+        cost = "item=%d-%d" % (cost_item_id, cost_total)
+    else:
+        cost_item_id = None
+        cost_total = int(good.get("gemprice") or 0) * num
+        label = "Mall/gemToGiftbag id=%s" % mid
+        cost = "price=%d" % cost_total
 
-        got = state.mutate(apply_token, "Mall/gemToGiftbag token id=%s num=%d item=%d-%d"
-                           % (mid, num, cost_item_id, cost_total))
-        if got is None:
-            return {"status": 0}
-        state.log_note("Mall/gemToGiftbag token id=%s -> %s"
-                       % (mid, json.dumps(got, ensure_ascii=False)))
-        return {"status": 1}
-
-    price = int(good.get("gemprice") or 0) * num
+    class RejectPurchase(Exception):
+        pass
 
     def apply(d):
-        u = state.ui(d)
-        if int(u.get("gem") or 0) < price:
-            return None
-        if price:
-            state.add_res(d, gem=-price)
-        return _grant_good(d, good, num)
+        # mutate 正常返回即保存，余额不足须在锁内中止。
+        if cost_item_id is not None:
+            if cost_total > 0:
+                if _item_num(d, cost_item_id) < cost_total:
+                    raise RejectPurchase
+                state.add_item(d, cost_item_id, -cost_total)
+        else:
+            if int(state.ui(d).get("gem") or 0) < cost_total:
+                raise RejectPurchase
+            if cost_total:
+                state.add_res(d, gem=-cost_total)
 
-    got = state.mutate(apply, "Mall/gemToGiftbag id=%s num=%d price=%d"
-                              % (mid, num, price))
-    if got is None:
+        # _grant_prize 在原列表末尾追加。锁内截取本单增量，绝不二次发奖。
+        start = len(d.get("gun_with_user_info") or [])
+        got = _grant_good(d, good, num)
+        if any("prize_missing" in entry for entry in got):
+            raise RejectPurchase
+        added = (d.get("gun_with_user_info") or [])[start:]
+        return got, [{"id": g["id"], "gun_id": g["gun_id"]} for g in added]
+
+    try:
+        got, guns = state.mutate(apply, "%s num=%d %s" % (label, num, cost))
+    except RejectPurchase:
         return {"status": 0}
-    state.log_note("Mall/gemToGiftbag id=%s -> %s" % (mid, json.dumps(got, ensure_ascii=False)))
-    # 只回 status：客户端 MallGood.RequestBuyGoodHandle 拿到 status==1 后，
-    # **紧跟的那段就是本地扣钻石**（UserInfo.set_gem(gem - GetBatchGemPrice(num))）。
-    # 千万别塞 `prize`：它期望的是 Package 对象（JsonData），塞 int 会在
-    # Package.GetPackage 抛 "The JsonData instance has to be initialized first"，
-    # 异常一抛后面的扣款就不执行了——2026-10-08 实机实证：塞 [prize_id] 时
-    # 界面钻石数不动（服务端已扣，重登才对上），去掉后本地扣款恢复正常。
-    return {"status": 1}
+    state.log_note("%s -> %s" % (label, json.dumps(got, ensure_ascii=False)))
+    reply = {"status": 1}
+    if guns:
+        reply["gf_gun_add_list"] = guns
+    return reply
 
 
 @handler("Mall/gemToItem")
@@ -672,9 +681,7 @@ def mall_gem_to_item(uid, req):
 
     口径逐行对齐 mall_gem_to_giftbag：查行 → price=gemprice×num →
     余额不足回 status=0 → 扣钻 + _grant_good（item_ids "10606-5" →
-    10606 += 5×num）。额外把 battlepass_pt_item["10606"] 同额加上：客户端
-    协议等级/经验条读它（服务端 _bp_level 同口径 = pt÷30+1），而 _grant_good
-    只写 item_with_user_info。存量值不动，只做增量。
+    10606 += 5×num）。state.add_item 同步协议积分，商城只记录本次增量。
 
     响应只回 {"status":1}：status==1 之后客户端紧跟本地扣款，塞 prize 会让
     Package.GetPackage 抛异常中断扣款（见 mall_gem_to_giftbag 的实机结论）。
@@ -735,19 +742,21 @@ def mall_gem_to_item(uid, req):
     def apply(d):
         u = state.ui(d)
         if int(u.get("gem") or 0) < price:
+            if bp_add:
+                raise _BpRejected
             return None
         if price:
             state.add_res(d, gem=-price)
         got = _grant_good(d, good, num)
         if bp_add:
-            pt = d.get("battlepass_pt_item")
-            if isinstance(pt, dict):
-                pt["10606"] = str(int(pt.get("10606") or 0) + bp_add)
-                got.append({"battlepass_pt": bp_add})
+            got.append({"battlepass_pt": bp_add})
         return got
 
-    got = state.mutate(apply, "Mall/gemToItem id=%s num=%d price=%d"
-                              % (mid, num, price))
+    try:
+        got = state.mutate(apply, "Mall/gemToItem id=%s num=%d price=%d"
+                                  % (mid, num, price))
+    except _BpRejected:
+        return {"status": 0}
     if got is None:
         return {"status": 0}
     state.log_note("Mall/gemToItem id=%s -> %s"
@@ -1190,38 +1199,54 @@ def mall_if_able(uid, req):
     return {}
 
 
+def _quick_resource_grant(key, gems):
+    """506 OneClickBuyPackage：单精度乘积按千分位修正，再向下取整。"""
+    def f32(value):
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+
+    rate = f32(2.77 if key == "part" else 8.33)
+    amount = f32(f32(gems) * rate)
+    return math.floor(f32(round(f32(amount * 1000)) / 1000))
+
+
 @handler("Mall/quickBuyResource")
 def mall_quick_buy_resource(uid, req):
-    """一键购买资源包（客户端 OneClickBuyPackage → Mall/quickBuyResource）。
+    """506 midx 101209 的 resource 是各项分配的钻石数，成功仍回 CheckONE 的 []。"""
+    invalid = {"_quick_buy_error": "invalid-gems"}
+    resource = req.get("resource") if isinstance(req, dict) else None
+    if isinstance(resource, str):
+        try:
+            resource = json.loads(resource)
+        except (ValueError, RecursionError):
+            return invalid
+    if not isinstance(resource, dict) or not resource or any(
+            k not in state.WALLET_KEYS or type(v) is not int or v <= 0
+            for k, v in resource.items()):
+        return invalid
+    price = sum(resource.values())
 
-    信封：**json**（按契约与同族购买端点，非本端点实证）——
-      · URL 实证：tools/_simrecon_requrls_map.out:132 `static+0x428
-        'Mall/quickBuyResource'`；(0x428-0x378)/8+111=133 = RequestUrls
-        字段索引 133，打印为 GemQuickBuyResource；
-      · 客户端入口：clsfields OneClickBuyPackage fields=23（costResourceGem /
-        currentGoodType / itemId / mallGoodLeft / mallGoodRight / … /
-        __Hotfix0_RequestQuicklyBuyResource / __Hotfix0_QuicklyBuyResourceHandle），
-        findmethod midx=101209 / 101210；
-      · 方法名不以 SuccessJsonHandleData / SuccessHandleData 结尾 → 信封无法按
-        定案判据判定；keyscan 101209 --all / 101210 --all 无键名输出
-        （dis_one 反查为 OPSConfig::get_endTime，symmap 错位）→ 请求键无实证。
+    class _QuickBuyReject(Exception):
+        pass
 
-    请求键 / 响应键：**均无实证**（契约 requestKeys / requiredKeys 均为空，
-    confidence=low）→ 按硬规则 3 实现为**最小安全骨架**：不改 L1、不扣钻、
-    不发奖，只回结构合法的空对象 {}（合法 JsonData 对象；客户端 get_Item
-    取缺失键得 null 而非抛异常，回 [] 会变成数组型 JsonData）。
-    **契约未实证，实机验证后再定形。**
+    def apply(d):
+        gems = int(state.ui(d).get("gem") or 0)
+        if gems < price:
+            # mutate 即使返回 None 也会 save，拒单须在锁内中止。
+            raise _QuickBuyReject("no-gems")
+        grants = {k: _quick_resource_grant(k, v) for k, v in resource.items()}
+        if min(grants.values()) <= 0:
+            raise _QuickBuyReject("invalid-gems")
+        state.add_res(d, gem=-price)
+        state.add_wallet(d, **grants)
+        return gems, grants
 
-    为什么不沿用 gemToResource 的成交路径：`type=="2"` 是 gemToResource
-    （handlers.py:6765，实抓 requests.log:165753 定案）的商品筛选口径，本端点
-    的请求键无实证 → 拿未实证的键去解析商品 id 再扣钻，一旦解析错位就会白扣
-    玩家钻石（不可逆）。契约虽标 reuse=mall_gem_to_resource，但那是「同族参照」
-    而非「本端点已实证」，与 confidence=low 下的最小骨架要求冲突时以硬规则 3
-    为准。**待实机抓包确认请求键与成交语义后，再按 gemToResource 口径补成交。**
-    """
-    state.log_note("Mall/quickBuyResource 键未实证，仅留痕 req=%r"
-                   % (str(req)[:200],))
-    return {}
+    try:
+        before, grants = state.mutate(apply, "Mall/quickBuyResource price=%d" % price)
+    except _QuickBuyReject as exc:
+        return {"_quick_buy_error": str(exc)}
+    state.log_note("Mall/quickBuyResource resource=%s grants=%s gem=%d->%d"
+                   % (resource, grants, before, before - price))
+    return []
 
 
 @handler("Mall/setMallSkinGift")
@@ -2234,18 +2259,17 @@ def _operation_stc_row(op_id):
     return None
 
 
-def _operation_gain(op_row, batches, stc_row):
-    """一轮收益 × 批次。STC mp/ammo/mre/part = 单轮基准；
-    指挥官等级加成实测 = min(lv,90)*0.1%（152 级面板 500→545/900→981）。
-    先按轮 floor 再乘批次，与面板单轮显示一致。"""
-    u = ui()
-    level = int(u.get("lv") or 1)
-    factor = 1.0 + 0.001 * min(90, max(level, 1))
+def _operation_gain(d, batches, stc_row):
+    """STC 单轮基准按千分比取整后乘批次，避免 1200 × 1.005 截成 1205。
+    APPROX：沿用指挥官等级口径（152 级面板 500→545/900→981）。
+    客户端 GetLogisticsResourceAfterFactor 查功能技能，尚未证实与等级等价。"""
+    level = int(state.ui(d).get("lv") or 1)
+    factor = 1000 + min(90, max(level, 1))
     gain = {}
     for k in ("mp", "ammo", "mre", "part"):
         base = int(float((stc_row or {}).get(k, 0) or 0))
         if base:
-            gain[k] = int(base * factor) * max(0, int(batches))
+            gain[k] = (base * factor // 1000) * max(0, int(batches))
     return gain
 
 
@@ -2277,9 +2301,8 @@ def start_operation(uid, req):
 
 @handler("Operation/finishOperation")
 def finish_operation(uid, req):
-    """后勤结算。请求 {operation_id}（实抓）。到点收取：按剩余批次数
-    exec_num 全额结算并移除该行；exec_num>1 时（客户端在批次未满时不会发
-    finish，但兜底）只结一轮并开下一轮。"""
+    """OperationAction.RequestFinishOperationHandle 逐项读掉落和大成功，
+    每项按本地表加一轮资源，循环后清队。已结算的重试回空数组。"""
     op_id = str(req.get("operation_id") or 0)
     stc_row = _operation_stc_row(op_id)
 
@@ -2291,25 +2314,22 @@ def finish_operation(uid, req):
                 row = r
                 break
         if row is None:
-            return None, {}
-        exec_left = int(row.get("exec_num") or 1)
-        gain = _operation_gain(row, max(1, exec_left), stc_row)
+            return 0, {}
+        batches = max(1, int(row.get("exec_num") or 1))
+        gain = _operation_gain(d, batches, stc_row)
         state.add_wallet(d, **gain)
         rows.remove(row)
         # 任务进度：后勤完成一次（5189 operation「累计后勤支援」/5188
         # operation 行）。只在本行真的存在并结算完时记，早退（row is None）
         # 不记；abortOperation 是中止，不算完成，故那里不埋点。
         _quest_tick(d, "operation")
-        return rows, gain
+        return batches, gain
 
-    rows_after, gain = state.mutate(
+    batches, gain = state.mutate(
         apply, "Operation/finishOperation op=%s" % op_id)
     state.log_note("Operation/finishOperation op=%s gain=%r" % (op_id, gain))
-    d = state.load()
-    if rows_after is None:
-        return {"operation_act_info": d.get("operation_act_info", []),
-                "user_info": state.ui(d)}
-    return {"operation_act_info": rows_after, "user_info": state.ui(d)}
+    # APPROX：沿用普通成功、无额外掉落。item_id 必须为字符串，big_success 走布尔转换。
+    return [{"item_id": "0", "big_success": 0} for _ in range(batches)]
 
 
 @handler("Operation/abortOperation")
@@ -2336,7 +2356,7 @@ def abort_operation(uid, req):
         duration = int(float((stc_row or {}).get("duration", 0) or 0)) or 1
         elapsed = max(0, state.now() - int(float(row.get("start_time") or 0)))
         batches = min(exec_num, elapsed // duration)
-        gain = _operation_gain(row, batches, stc_row)
+        gain = _operation_gain(d, batches, stc_row)
         state.add_wallet(d, **gain)
         rows = [r for r in rows if r is not row]
         d["operation_act_info"] = rows
@@ -2867,6 +2887,7 @@ def establish_upgrade(uid, req):
             return {"why": "coin1:%d<%d" % (have, coin), "row": row}
         if coin:
             state.add_res(d, coin1=-coin)
+            _rb_tick(d, "consume_build_coin", n=coin)
         row["upgrade_establish_id"] = str(nxt.get("establish_id") or "")
         row["upgrade_starttime"] = str(now)
         return {"why": "", "row": row, "coin": coin,
@@ -3570,12 +3591,19 @@ def _bp_ensure_row(d, bp_id, now=None):
     return row
 
 
-def _bp_current_pt(d):
-    """当期 pt：全局累计 10606 − 当期建行基数（换期从 0 起，旧行不动）。
+def _bp_add_pt(d, amount):
+    """首笔发卡可能早于 Battlepass/index，须在加分前快照旧期累计值。"""
+    cur = _bp_current_id()
+    if cur is not None:
+        _bp_ensure_row(d, cur)
+    pt = d.get("battlepass_pt_item")
+    if not pt:
+        pt = d["battlepass_pt_item"] = {}
+    pt["10606"] = str(int(pt.get("10606") or 0) + amount)
 
-    当期行还没建（纯读端点、尚未 ensure）时基数视为 0——与旧口径一致，
-    建行那一刻起才切到当期口径，避免登录页/协议页前后跳变。
-    """
+
+def _bp_current_pt(d):
+    """当期 pt = 全局累计 − 当期建行基数。未建行时预览建行后的 0。"""
     try:
         pt = int((d.get("battlepass_pt_item") or {}).get("10606") or 0)
     except (TypeError, ValueError):
@@ -3584,7 +3612,7 @@ def _bp_current_pt(d):
     if cur is None:
         return pt
     if _bp_find_row(d, cur) is None:
-        return pt
+        return 0
     try:
         base = int((d.get("battlepass_pt_base") or {}).get(str(cur)) or 0)
     except (TypeError, ValueError):
@@ -3637,14 +3665,57 @@ def _has_bp_marker(d):
     return False
 
 
+class _BpRejected(Exception):
+    """中止本次协议写入。state.mutate 在正常返回 None 时仍会存档。"""
+
+
+def _bp_mutate(bp, apply, note):
+    def update(d):
+        # _bp_ensure_row 也能读到历史行。只有当期有效行可购买或领取。
+        if bp != _bp_current_id() or bp not in battlepass_rewards():
+            raise _BpRejected
+        row = _bp_ensure_row(d, bp)
+        if row is None or str(row.get("is_expired")) == "1":
+            raise _BpRejected
+        result = apply(d, row)
+        if result is None:
+            raise _BpRejected
+        return result
+
+    try:
+        return state.mutate(update, note)
+    except _BpRejected:
+        return None
+
+
+def _bp_claim_levels(d, row, field, rewards, lv):
+    """在同一次 mutate 中按档落账，只返回本次新领的等级和对应奖包。"""
+    claimed = {int(x) for x in str(row.get(field) or "").split(",")
+               if x.strip().isdigit()}
+    bonus = {}
+    for level, pid in sorted(rewards.items()):
+        if level <= 0 or level > lv or level in claimed:
+            continue
+        # 5079 必须取全列。七列投影只要命中道具/资源就会漏掉同包的礼物等。
+        if not _prize_all_row(pid):
+            continue  # 缺全列时保留该档，恢复后可重领，不能回退到七列。
+        pkg = {k: v for k, v in _prize_package(pid).items() if v}
+        if not pkg:
+            continue
+        bonus[str(level)] = _grant_package(d, pkg)
+        claimed.add(level)
+    if bonus:
+        row[field] = ",".join(str(x) for x in sorted(claimed))
+    return bonus
+
+
 @handler("Battlepass/getAllBonus")
 def battlepass_all_bonus(uid, req):
     """一键领取协议奖励（客户端 GetAllPrize → RequestGetAllBonus）。
 
-    请求 {"battlepass_id":43}；响应被 PassOrderDynamicData.SetData/AddData 按
-    battlepass_id / free_bonus / paid_bonus / extra_bonus / is_expired 吃进去，
-    客户端再拿新旧 free_bonus 的差集去查表 5187 的等级→奖包地图，弹 RewardBox
-    ——所以回的行字段必须和 Battlepass/index 的 battlepass_with_user 行同形。
+    PassOrderDynamicData.AddData 合并字典键。RequestGetAllBonus 对每个键的值
+    调 Package.AddPackageJson，再统一 GetPackage。不能回放已领档，也不能用 1
+    占位。登录 / index 仍走 SetData，读取行内完整的逗号分隔领取历史。
 
     发奖口径：免费轨 = free 地图里 ≤ 当前等级且未领的等级，逐级发奖池表 5079 的
     奖包（如 110014 → 道具 601×2），已领等级写回 free_bonus。
@@ -3657,56 +3728,31 @@ def battlepass_all_bonus(uid, req):
     if not bp:
         bp = str(_bp_current_id() or "")
     cfg = battlepass_rewards().get(bp) or {}
+    free = _level_map(cfg.get("free"))
+    paid = _level_map(cfg.get("paid"))
 
-    def apply(d):
-        row = _bp_ensure_row(d, bp)      # 换期后缺当期行 → 自动建（_bp_ensure_row）
-        if row is None:
-            return None
+    def apply(d, row):
         lv = _bp_level(d)
-        claimed = {int(x) for x in str(row.get("free_bonus") or "").split(",")
-                   if x.strip().isdigit()}
-        free = _level_map(cfg.get("free"))
-        newly = [x for x in sorted(free) if x <= lv and x not in claimed]
-        got = []
-        for x in newly:
-            got += _grant_prize(d, free[x])
-        if newly:
-            row["free_bonus"] = ",".join(str(x) for x in sorted(claimed | set(newly)))
-        paid_claimed = {int(x) for x in str(row.get("paid_bonus") or "").split(",")
-                        if x.strip().isdigit()}
-        newly_paid = []
-        if str(row.get("extra_bonus")) == "1":   # 付费解锁按行（type=99 写入）
-            paid = _level_map(cfg.get("paid"))
-            newly_paid = [x for x in sorted(paid) if x <= lv and x not in paid_claimed]
-            for x in newly_paid:
-                got += _grant_prize(d, paid[x])
-            if newly_paid:
-                row["paid_bonus"] = ",".join(
-                    str(x) for x in sorted(paid_claimed | set(newly_paid)))
-        return row, newly, newly_paid, got
+        free_bonus = _bp_claim_levels(d, row, "free_bonus", free, lv)
+        paid_bonus = {}
+        if str(row.get("extra_bonus")) == "1":
+            paid_bonus = _bp_claim_levels(d, row, "paid_bonus", paid, lv)
+        return lv, free_bonus, paid_bonus
 
-    res = state.mutate(apply, "Battlepass/getAllBonus id=%s" % bp)
+    res = _bp_mutate(bp, apply, "Battlepass/getAllBonus id=%s" % bp)
     if res is None:
         return {"status": 0}
-    row, newly, newly_paid, got = res
-    prev_free = {int(x) for x in str(row.get("free_bonus") or "").split(",")
-                 if x.strip().isdigit() and int(x) != 0}
-    prev_paid = {int(x) for x in str(row.get("paid_bonus") or "").split(",")
-                 if x.strip().isdigit() and int(x) != 0}
+    lv, free_bonus, paid_bonus = res
+    newly = [int(x) for x in free_bonus]
+    newly_paid = [int(x) for x in paid_bonus]
+    got = ([{"package": str(free[x])} for x in newly]
+           + [{"package": str(paid[x])} for x in newly_paid])
     state.log_note("Battlepass/getAllBonus id=%s lv=%s +free=%s +paid=%s -> %s"
-                   % (bp, _bp_level(l1()), newly, newly_paid,
-                      json.dumps(got, ensure_ascii=False)))
-    # 响应形态：free_bonus/paid_bonus/extra_bonus 必须是**字典**（键 = 等级字符串）——
-    # 客户端 PassOrderDynamicData.AddData 对这三个键取 ((IDictionary)v).Keys 并入已领
-    # 集合，SuccessHandleData 再用每个键（等级）查自己的表弹 RewardBox；值用不到。
-    # 回字符串抛 "The JsonData instance has to be initialized first"，回数组抛
-    # "Instance of JsonData is not a dictionary"（2026-10-08 两次实机实证）。
-    # 登录侧的 battlepass_with_user 行仍是 "1,3,5" 字符串（那条走 SetData 的
-    # String::Split 口径），两者形态不同，别混。
+                   % (bp, lv, newly, newly_paid, json.dumps(got, ensure_ascii=False)))
     return {
         "battlepass_id": int(bp) if bp.isdigit() else bp,
-        "free_bonus": {str(x): 1 for x in sorted(prev_free)},
-        "paid_bonus": {str(x): 1 for x in sorted(prev_paid)},
+        "free_bonus": free_bonus,
+        "paid_bonus": paid_bonus,
         "extra_bonus": {},
     }
 
@@ -3717,26 +3763,20 @@ def battlepass_get_bonus(uid, req):
 
     请求（RequestGetBonus::Request 反汇编定案）：
       {"battlepass_id": X, "type": T, "param": P}
-    响应被 RequestGetBonus.SuccessHandleData 读 `bonus`（字典）——
-    PassOrderDynamicData 合并键集合，值传 Package::AddPackageJson；
-    与 getAllBonus 同款「值填 1 不炸」实证口径，奖包本体服务端落账。
+    type=1/2 成功回调按 param 查 bonus。键存在就把请求自带的 Package
+    交给 GetPackage，响应值只是附加 JSON。未新领必须省略键，不能用空数组占位。
 
     - type=99（本地移植约定）：**购买增量补给**。当期行未解锁
       （row.extra_bonus!="1"）时扣 content/battlepass.json 的 price_gem
       （默认 30）钻石并发标记道具，**只解锁不代领**——等级奖励仍留给玩家
       逐格/一键领取（v1 在这里批量写 paid_bonus，结果客户端格子显示可领、
       点了却拿不到，一键领取也跳过：服务端已领 vs 客户端未领互相矛盾，
-      2026-10-11 实机复现）。客户端解锁态由 Lua 热修判定（会话内已购标记
-      → Advanced；重登后 GetItem(140085) 兜底）。
-      付费解锁**按行**（换期后每期单独解锁）；道具 140085 照发以兼容客户端
-      PlayerPrefs，但服务端判据是当期行 extra_bonus，不是道具持有。
+      2026-10-11 实机复现）。付费解锁只认当期行 extra_bonus，保留旧版标记道具。
+      param=1 另回当期确认、扣后余额和是否首购，供购买页立即同步。
+      param=0 仍回旧版空 bonus。
       换期后当期行缺失 → 自动建行再买（_bp_ensure_row）。
     - type=1/2（官方口径：1=免费轨 2=付费轨，param=等级）：单级领取，幂等。
-      **响应值必须是数组**：RequestGetBonus.SuccessHandleData 把值传给
-      Package.GetPackage(..., json, ...) 做 json[i] 数组取值，回 int 抛
-      「The JsonData instance has to be initialized first」→ 领取流程整个死掉
-      （2026-10-11 logcat 实抓栈）。元素用 "<等级>:<奖包id>" 源串（GetPackage
-      的 source 口径与 5187 表的 "1:110001" 一致）。
+      首次领取保留非空数组 ["等级:奖包id"]，GetPackage 会对附加 JSON 取 [0]。
     请求不带期号时兜底当期（_bp_current_id）；当期行缺失 → 自动建行。
     钻石不够 / 无此协议行 → {"status": 0}。
     """
@@ -3751,56 +3791,44 @@ def battlepass_get_bonus(uid, req):
     cfg = battlepass_rewards().get(bp) or {}
 
     if btype == 99:
-        def apply(d):
-            row = _bp_ensure_row(d, bp)   # 换期后行缺失也允许直接购买（自动建行）
-            if row is None:
-                return None
-            if str(row.get("extra_bonus")) != "1":   # 付费解锁按行（每期单独）
+        def apply(d, row):
+            u = state.ui(d)
+            purchased = str(row.get("extra_bonus")) != "1"
+            if purchased:
                 price = bp_price()
-                u = state.ui(d)
                 if int(u.get("gem") or 0) < price:
-                    return False       # 钻石不够 → status 0（客户端弹订单异常）
+                    return None
                 state.add_res(d, gem=-price)
                 state.add_item(d, BP_UNLOCK_ITEM, 1)
-                # 跨重登解锁标记：客户端 SetData 把行 extra_bonus 吃进
-                # dynamicDataMap.extraBonus（Lua 热修读它判解锁）。GetItem(140085)
-                # 实测不可靠（2026-10-08/11 两轮道具探针都无法原生解锁），
-                # 但道具照发以兼容 PlayerPrefs 口径。
                 row["extra_bonus"] = "1"
-            return True                # 只解锁不代领（docstring）
+            return {"battlepass_id": int(bp), "gem": int(u.get("gem") or 0),
+                    "purchased": int(purchased)}
 
-        res = state.mutate(apply, "Battlepass/getBonus buy id=%s" % bp)
-        if res is None or res is False:
+        res = _bp_mutate(bp, apply, "Battlepass/getBonus buy id=%s" % bp)
+        if res is None:
             return {"status": 0}
+        if param == 1:
+            return {"bonus": {}, "gf_bp": res}
         return {"bonus": {}}
 
     if btype in (1, 2):
         field = "free_bonus" if btype == 1 else "paid_bonus"
         tmap = _level_map(cfg.get("free" if btype == 1 else "paid"))
 
-        def apply(d):
-            row = _bp_ensure_row(d, bp)   # 换期后当期行缺失 → 自动建行
-            if row is None or param not in tmap:
+        def apply(d, row):
+            if param not in tmap:
                 return None
             if btype == 2 and str(row.get("extra_bonus")) != "1":
-                return []              # 未购买付费轨，不允许领取付费档
-            claimed = {int(x) for x in str(row.get(field) or "").split(",")
-                       if x.strip().isdigit()}
-            got = []
-            if param > _bp_level(d) or param in claimed:
-                return got             # 不可领 / 已领：幂等空手
-            got += _grant_prize(d, tmap[param])
-            row[field] = ",".join(str(x) for x in sorted(claimed | {param}))
-            return got
+                return {}
+            return _bp_claim_levels(d, row, field, {param: tmap[param]}, _bp_level(d))
 
-        res = state.mutate(apply, "Battlepass/getBonus id=%s t=%d p=%d"
-                           % (bp, btype, param))
+        res = _bp_mutate(bp, apply, "Battlepass/getBonus id=%s t=%d p=%d"
+                         % (bp, btype, param))
         if res is None:
             return {"status": 0}
-        # 值=数组（GetPackage 做 json[i] 取值，见 docstring）；空手也回数组形态。
         if res:
             return {"bonus": {str(param): ["%d:%d" % (param, tmap[param])]}}
-        return {"bonus": {str(param): []}}
+        return {"bonus": {}}
 
     return {"bonus": {}}
 
@@ -3898,11 +3926,11 @@ PRESENT_FILE = os.path.join(STC_DIR, "present_info.json")
 
 
 def present_rows():
-    """礼盒表（客户端 stc 5180，解码自 stc_package.zip，mtime 热加载）。
-
-    值 = [type, arg, num, gift_id, gift_num, icon_id]；gift_id 指向奖池表 5079
-    （如 1500375 基础装备自选序标 → 140001，其第 16 列 "16,20,32,44,66,72,90"
-    就是可选装备池，与实抓 select_list 的 equip_ids 对上）。"""
+    """5180 → [type, arg, num, prize_id, drop_package_id, expire_prize_id]。"""
+    rows = _stc_zip_rows("5180")
+    if rows:
+        return {str(r[0]): r[1:6] + [r[7]] for r in rows}
+    # 旧离线环境只有同列的 JSON 投影。
     with _lock:
         mtime = os.path.getmtime(PRESENT_FILE)
         rec = _cache.get("present")
@@ -3912,85 +3940,71 @@ def present_rows():
         return _cache["present"][1]
 
 
-def _count_map(obj):
-    """select_list 里 {"16":1} / {"16":"1"} → [(16, 1)]。"""
+def _selection_entries(obj, offers=None):
+    """返回 (候选 ID, 所选份数)。字典键中的 -数量 是奖品规格，不能当倍数再乘。"""
+    if isinstance(obj, dict):
+        entries = obj.items()
+    elif isinstance(obj, (list, tuple)):
+        return [pair for value in obj for pair in _selection_entries(value, offers)]
+    elif isinstance(obj, str):
+        entries = [(v, 1) for v in obj.split(",")]
+    else:
+        entries = [(obj, 1)]
     out = []
-    if not isinstance(obj, dict):
-        return out
-    for k, v in (obj or {}).items():
-        try:
-            out.append((int(k), int(v)))
-        except (TypeError, ValueError):
-            continue
+    for token, count in entries:
+        raw, sep, suffix = str(token).strip().partition("-")
+        key = _positive_count(raw)
+        if offers is not None:
+            if key not in offers or (sep and suffix != offers[key]):
+                raise ValueError("invalid selection")
+        out.append((key, _positive_count(count)))
     return out
 
 
-def _selection_entries(obj):
-    """select_list 条目统一成 [(id, 数量)]。
-
-    两种实抓键格式：装备自选 {"equip_ids":{"16":1}}（键=纯 id）；
-    装扮自选 {"gift":{"30007-1":1}}（键="id-数量"，皮肤/道具池）。
-    融合自选（sangvis）的客户端写法未实抓，额外兼容列表 [2004] /
-    字符串 "2004" / "2004-1"（同样按 id-数量 解析）。
-    """
-    # 裸整数（select_list.sangvis = 2004）也要成立：旧实现落到 _count_map
-    # 对 int 调 .items()，异常穿出 giftbox_open → 客户端 500。
-    if isinstance(obj, int) and not isinstance(obj, bool):
-        return [(int(obj), 1)] if obj > 0 else []
-    if isinstance(obj, str):
-        obj = [x for x in obj.split(",") if x.strip()]
-    if isinstance(obj, (list, tuple)):
-        out = []
-        for v in obj:
-            if isinstance(v, dict):
-                out += _selection_entries(v)
-                continue
-            part = str(v).strip()
-            num = 1
-            if "-" in part:
-                a, _, b = part.partition("-")
-                if a.strip().isdigit() and b.strip().isdigit():
-                    part, num = a.strip(), int(b.strip())
-            if part.isdigit():
-                out.append((int(part), num))
-        return out
-    out = _count_map(obj)
-    if out:
-        return out
-    for k, v in (obj or {}).items():
-        part = str(k).split("-")[0].strip()
-        if not part.isdigit():
-            continue
-        try:
-            out.append((int(part), int(v)))
-        except (TypeError, ValueError):
-            continue
-    return out
+def _selected_package(row, sel, required):
+    """选择按 5079 原列落账。1500240/1500270 同一池可选融合单位或 512×800。"""
+    if not isinstance(sel, dict) or not sel:
+        raise ValueError("missing selection")
+    pkg = _package(sangvis="", vehicle_component="")
+    total = 0
+    for key, obj in sel.items():
+        field = "gun_id" if key == "gun_ids" else key
+        if field == "gift" and not row.get("gift") and row.get("item_ids"):
+            field = "item_ids"  # 旧客户端道具自选也用 gift 键
+        if field not in ("gun_id", "equip_ids", "sangvis", "skin", "item_ids",
+                         "gift", "fairy_ids", "vehicle_component"):
+            raise ValueError("unknown selection field")
+        offers = {}
+        for token in str(row.get(field) or "").replace(";", ",").split(","):
+            raw, _, amount = token.partition("-")
+            offers[_positive_count(raw)] = amount or "1"
+        picks = _selection_entries(obj, offers)
+        if not picks:
+            raise ValueError("empty selection")
+        for key_id, n in picks:
+            total += n
+            if total > required:
+                raise ValueError("too many selections")
+            if field in ("item_ids", "gift"):
+                chunk = "%d-%d" % (key_id, _positive_count(offers[key_id]) * n)
+                pkg[field] = (pkg[field] + "," + chunk).strip(",")
+            elif field in ("gun_id", "equip_ids"):
+                pkg[field].extend([key_id] * n)
+            elif field == "fairy_ids":
+                pkg[field].extend(["%d-%s" % (key_id, offers[key_id])] * n)
+            else:
+                sep = ";" if field == "vehicle_component" else ","
+                pkg[field] = sep.join(filter(None, [pkg[field]] + [str(key_id)] * n))
+    if total != required:
+        raise ValueError("selection count does not match box count")
+    return pkg
 
 
 PRIZE_POOLS_FILE = os.path.join(STC_DIR, "prize_pools.json")
 
 
-def skin_id_set():
-    """皮肤表（stc skin.json）全量 id 集合，mtime 热加载——自选条目按它
-    区分皮肤/道具。"""
-    path = os.path.join(STC_DIR, "skin.json")
-    with _lock:
-        mtime = os.path.getmtime(path)
-        rec = _cache.get("skin_ids")
-        if not rec or rec[0] != mtime:
-            with open(path, encoding="utf-8") as f:
-                _cache["skin_ids"] = (mtime,
-                                      {r["id"] for r in json.load(f)})
-        return _cache["skin_ids"][1]
-
-
 def prize_pools():
-    """自选盒 → 池型映射（data/stc/prize_pools.json，mtime 热加载）。
-
-    由 5079 奖池表全列反推 + 实抓印证的列语义生成：col10=人形、col12=道具、
-    col14=皮肤、col15=装备、sangvis=融合单位列。键=礼盒道具 id，
-    值={kind, gift_id, pool}。"""
+    """保留旧版离线核查工具的静态投影入口。实际发奖以 5180 / 5079 为准。"""
     with _lock:
         mtime = os.path.getmtime(PRIZE_POOLS_FILE)
         rec = _cache.get("prize_pools")
@@ -4000,152 +4014,208 @@ def prize_pools():
         return _cache["prize_pools"][1]
 
 
+def _present_pool(drop_id):
+    """5183 明列的 content_ids 保序查 5182 主键。1800008/9 不能按 5182[1] 反查。"""
+    drops = {r[0]: r[1] for r in _stc_zip_rows("5183")}
+    contents = {r[0]: r for r in _stc_zip_rows("5182")}
+    rows = [contents[_positive_count(cid)] for cid in drops[drop_id].split(",")]
+    kind = rows[0][2]
+    if kind not in (10, 101, 102) or any(r[2] != kind for r in rows):
+        raise ValueError("invalid drop type")
+    if kind == 101:
+        guns = {r[0] for r in _stc_rows("5005")}
+    skins = {}
+    if kind == 102:
+        skins = {r[0]: r[6] for r in _stc_rows("5087") if r[6]}
+    pool = []
+    for _, _, _, pid in rows:
+        row = _prize_all_row(pid)
+        if not isinstance(row, dict) or any(k not in row for k in _PKG_KEYS):
+            raise ValueError("missing drop prize")
+        if kind == 101:
+            gid = _positive_count(row["gun_id"])
+            if gid not in guns:
+                raise ValueError("missing gun")
+            pool.append((gid, _package(gun_id=[gid])))
+        elif kind == 102:
+            gift = str(row["gift"])
+            gid = _positive_count(gift.split("-")[0])
+            if gift != "%d-1" % gid or gid not in skins:
+                raise ValueError("invalid skin gift")
+            pool.append((gid, _package(gift=gift)))
+        elif row.get("vehicle_component"):
+            cid = _positive_count(row["vehicle_component"])
+            if not _vehicle_component_5218_row(cid):
+                raise ValueError("missing vehicle component")
+            pool.append((cid, _package(vehicle_component=str(cid))))
+        else:
+            pkg = _prize_for_grant(pid)
+            if not pkg or not any(pkg[k] for k in (*state.WALLET_KEYS, "core", "item_ids", "gift")):
+                raise ValueError("invalid supply prize")
+            pool.append((pid, pkg))
+    return kind, pool, skins
+
+
+def _random_present(d, box_id, drop_id, n, sel):
+    """APPROX：表中无权重，按候选等权逐箱抽。批内新收集也算已拥有。"""
+    kind, pool, skins = _present_pool(drop_id)
+    if sel:
+        if box_id not in (1500205, 1500226, 1500227) or kind != 102:
+            raise ValueError("selection on random box")
+        # 这三张券的 present 文案为自选，item 文案为随机。只接受池内的完整选择。
+        gift_row = {"gift": ",".join(p["gift"] for _, p in pool)}
+        try:
+            return _selected_package(gift_row, sel, n)
+        except ValueError:
+            pass
+
+    preferred = []
+    if kind == 101:
+        from .factory import _gun_collect_ids
+        _, collected = _gun_collect_ids(d)
+        preferred = [p for p in pool if str(p[0]) not in collected]
+    elif kind == 102:
+        owned = d.get("skin_with_user_info") or {}
+        held = {int(g["item_id"]) for g in d.get("gift_with_user_info") or []
+                if int(g.get("number") or 0) > 0}
+        preferred = [p for p in pool if str(skins[p[0]]) not in owned and p[0] not in held]
+    pkg = _package()
+    components = []
+    for _ in range(n):
+        choice = random.choice(preferred or pool)
+        if preferred:
+            preferred.remove(choice)
+        part = choice[1]
+        if part.get("vehicle_component"):
+            components.append(part["vehicle_component"])
+        else:
+            _merge_package(pkg, part)
+    pkg["vehicle_component"] = ";".join(components)
+    return pkg
+
+
+def _present_package(d, box_id, box, n, sel):
+    kind, _, multi, pid, drop_id = box[:5]
+    if kind in (1, 4):
+        row = _prize_all_row(pid)
+        if not isinstance(row, dict) or any(k not in row for k in _PKG_KEYS):
+            raise ValueError("missing choice pool")
+        pkg = _selected_package(row, sel, n * (multi if kind == 4 else 1))
+    elif kind == 2:
+        pkg = _random_present(d, box_id, drop_id, n, sel)
+    elif kind == 3 and not sel:
+        pkg = _prize_for_grant(pid, n)
+        if not pkg:
+            raise ValueError("invalid fixed prize")
+    else:
+        raise ValueError("invalid present")
+
+    for field in ("item_ids", "gift", "coins"):
+        amounts = {}
+        for i, count in _item_chunks(pkg[field]):
+            amounts[i] = amounts.get(i, 0) + count
+        pkg[field] = ",".join("%d-%d" % pair for pair in amounts.items())
+    if pkg.get("vehicle_component"):
+        # _new_component_row 遇非字典会重置旧表，开箱时必须拒单保留存量。
+        if not isinstance(d.get("vehicle_component_with_user_info", {}), dict):
+            raise ValueError("invalid component inventory")
+        if any(not _vehicle_component_5218_row(cid) for cid in pkg["vehicle_component"].split(";")):
+            raise ValueError("unknown component")
+    return pkg
+
+
+def _grant_present(d, pkg):
+    """发奖后仅将本批新行投影为 506 Package.GetPackage 读取的对象，保留 L1 原行。"""
+    start = len(d.get("gun_with_user_info") or [])
+    old_fairies = set(d.get("fairy_with_user_info") or {}) if pkg["fairy_ids"] else None
+    _grant_prize_assets(d, pkg)
+
+    # 人形和妖精由 GetPackage 直接读专用实例键，不能用登录行的 id 代替。
+    if pkg["gun_id"]:
+        gun_fields = ("gun_id", "gun_level", "gun_exp", "number", "skill1",
+                      "life", "pow", "hit", "dodge", "rate")
+        pkg["guns"] = [
+            {"gun_with_user_id": int(r["id"]), **{k: int(r[k]) for k in gun_fields}}
+            for r in d["gun_with_user_info"][start:]]
+    if old_fairies is not None:
+        pkg["fairys"] = [
+            {"fairy_with_user_id": int(r["id"]), "fairy_id": int(r["fairy_id"]),
+             "passive_skill": int(r["passive_skill"] or 0), "fairy_exp": int(r["fairy_exp"]),
+             "quality_exp": int(r["quality_exp"])}
+            for i, r in d["fairy_with_user_info"].items() if i not in old_fairies]
+
+    # 其余三类逐行进构造函数。装备的 gun_with_user_id 是穿戴者，实例键仍是 id。
+    if pkg.get("equips"):
+        equip_fields = ("id", "equip_id", "gun_with_user_id", "pow", "hit", "dodge", "speed",
+                        "rate", "critical_percent", "critical_harm_rate", "armor_piercing",
+                        "armor", "shield", "damage_amplify", "damage_reduction", "night_view_percent",
+                        "bullet_number_up", "equip_level", "equip_exp", "adjust_count")
+        pkg["equips"] = [
+            {**{k: int(r[k]) for k in equip_fields}, "is_locked": bool(int(r["is_locked"]))}
+            for r in pkg["equips"]]
+    if pkg.get("sangvis_list"):
+        unit_fields = ("id", "sangvis_id", "sangvis_exp", "sangvis_advance",
+                       "sangvis_resolution", "sangvis_shape_n", "can_click", "favor", "life",
+                       "soul_bond_time", "skin", "sign", "special_effect")
+        flags = ("soul_bond", "is_locked", "is_collect", "sangvis_is_special")
+        skills = ("skill1", "skill2", "skill3", "skill_advance")
+        units = []
+        for r in pkg["sangvis_list"]:
+            unit = {k: int(r[k]) for k in unit_fields}
+            # SangvisGun 对 user_id 先 Contains 再 get_Int，非数值或超出 Int32 就省略。
+            if r["user_id"].isdecimal() and int(r["user_id"]) <= 0x7fffffff:
+                unit["user_id"] = int(r["user_id"])
+            unit.update({k: bool(int(r[k])) for k in flags})
+            unit.update({k: r[k] for k in skills})
+            units.append(unit)
+        pkg["sangvis_list"] = units
+    if pkg.get("vehicle_component"):
+        from .activity import _new_component_row
+        pkg["vehicle_component_list"] = []
+        for cid in pkg["vehicle_component"].split(";"):
+            row = _new_component_row(d, int(cid))
+            component = _vehicle_component_resp(row)
+            component["skill"] = row["skill"]  # 506 构造函数 get_String 后按逗号拆分。
+            pkg["vehicle_component_list"].append(component)
+
+
 @handler("Giftbox/open")
 def giftbox_open(uid, req):
-    """礼盒/自选箱打开（仓库道具 → 打开 → RequestOpenPresentBox → Giftbox/open）。
-
-    请求 {"gift_box_id":1500375,"open_num":1,"select_list":{"equip_ids":{"16":1}}}
-    （装备自选实抓）；装扮自选实抓 {"gift_box_id":1500385,...,
-    "select_list":{"gift":{"30007-1":1}}}（键="皮肤id-数量"，30007=skin 表装扮）。
-    响应形状（RequestOpenPresentBox::SuccessJsonHandleData 明文反汇编 + 官方抓包
-    样本归纳）：根对象 = Package 形——ctor 读 id/icon/user_exp/mp/ammo/mre/part/
-    gem/gem_pay/core/bp/bp_pay/commander_uniform_id/furniture/furniture_id/gift/
-    name/content；'gift' 是字符串，走 GiftPackage.GetGiftPackageListFromIdStr
-    （"奖包id-数量" 口径，与 mall_info.gift 一致，id 指奖池表 5079）；'is_due'
-    用 JsonData::Contains 探测（到期箱走回收分支）。成功路径客户端**自己扣箱**
-    （GameData.SetItem(现有数 - open_num)），服务端必须同步扣账，否则重登回涨。
-    GetPackage 应用资源后客户端弹获取演出（Performance），这就是「获取动画」。
-    自选发放类型按盒子的池型走（data/stc/prize_pools.json，5079 列语义：
-    col15=装备/col14=皮肤/col12=道具/col10=人形、融合=sangvis），响应类型直发——
-    装备/人形=纯 id 数组（equip_ids/gun_id）、道具="id-数量"串（item_ids）、
-    皮肤=纯 id 串（skin）、融合=sangvis 纯 id 串；普通箱按 present 表的 gift_id
-    走奖池表发放。融合自选（1500340/1500341/1500345）校验所选 id 在对应
-    5079 池内，允许重复获得，每份建一行 sangvis_with_user_info 并写图鉴。
-    """
-    box_id = str(req.get("gift_box_id") or "")
+    """根 Package 直接回本批资产。正常打开省略 is_due 和顶层 gun_with_user_id。"""
     try:
-        open_num = max(1, int(req.get("open_num") or 1))
-    except (TypeError, ValueError):
-        open_num = 1
-    sel = req.get("select_list") or {}
-    box = present_rows().get(box_id)
+        box_id = _positive_count(req.get("gift_box_id"))
+        n = _positive_count(req.get("open_num", 1))
+        box = present_rows().get(str(box_id))
+    except (IndexError, OSError, TypeError, ValueError):
+        return {"status": 0}
+    if not box:
+        return {"status": 0}
+    sel = req.get("select_list")
+
+    class RejectPresent(Exception):
+        pass
 
     def apply(d):
-        have = 0
-        for it in d.get("item_with_user_info") or []:
-            if str(it.get("item_id")) == box_id:
-                have = int(it.get("number") or 0)
-                break
-        if have < open_num:
-            return None                      # 箱不够 → 调用方回 status 0
-        got = []
-        equip_out, gun_out, item_out, skin_out = [], [], [], []
-        sangvis_out = []
-        # 自选条目：各键统一收集（键格式见 _selection_entries；客户端按池子
-        # 类型用不同键——装备 equip_ids、装扮/道具 gift、人形 gun_id（单数，
-        # 1500063 实抓）、融合 sangvis，其余键一并兜住）。
-        picks = []
-        for key in ("equip_ids", "gun_id", "gun_ids", "item_ids", "skin",
-                    "gift", "fairy_ids", "sangvis"):
-            picks += _selection_entries(sel.get(key))
-        merged = {}
-        for i, c in picks:
-            merged[i] = merged.get(i, 0) + c
-        # 发放类型：先按盒子的池型（5079 列语义，见 prize_pools），
-        # 没有映射的盒子按 id 归属兜底（皮肤表 → 道具）。
-        pool_entry = prize_pools().get(box_id) or {}
-        pool_kind = pool_entry.get("kind") or ""
-        if pool_kind == "sangvis":
-            # 融合自选：所选 id 必须落在 5079 对应池（gift_id 行 sangvis 列）。
-            pool_ids = {int(x) for x in str(pool_entry.get("pool") or "").split(",")
-                        if x.strip().isdigit()}
-            bad = sorted(i for i in merged if i not in pool_ids)
-            if bad:
-                state.log_note("Giftbox/open id=%s 融合选择不在池内: %r"
-                               % (box_id, bad))
-                return None
-            # 融合自选必须有选择：空 select_list 落到非自选分支会走
-            # _grant_prize(礼盒 id)，而 prize_info 里这几行是空行
-            # （[id,0,0,0,0,'','']）→ 箱子被扣、单位一个不发。宁可不扣。
-            if not merged:
-                state.log_note("Giftbox/open id=%s 融合自选未带 select_list，"
-                               "拒绝开箱" % box_id)
-                return None
-        # 校验通过后才扣箱（池外选择不能白扣，客户端会回 status 0）。
-        if box_id.isdigit():
-            state.add_item(d, int(box_id), -open_num)
-        skins = skin_id_set()
-        for i, cnt in merged.items():
-            kind = pool_kind
-            if not kind:
-                kind = "skin" if i in skins else "item"
-            n = cnt * open_num
-            if kind == "equip":
-                for _ in range(n):
-                    _new_equip_row(d, i)
-                equip_out += [i] * n
-                got.append({"equip": i, "num": n})
-            elif kind == "gun":
-                for _ in range(n):
-                    # 旧实现把 _new_gun_row 的返回值丢弃 → 自选人形盒
-                    # “扣箱但不到账”（INDEX_SKIN_CONTRACT §4.3）。建行 + 入收集
-                    # 必须原子发生。
-                    d.setdefault("gun_with_user_info", []).append(
-                        _new_gun_row(d, i))
-                    _gun_collect_add(d, i)
-                gun_out += [i] * n
-                got.append({"gun": i, "num": n})
-            elif kind == "skin":
-                for _ in range(n):
-                    state.add_skin(d, i)
-                skin_out += [i] * n
-                got.append({"skin": i, "num": n})
-            elif kind == "sangvis":
-                # 融合自选：允许重复获得（计划 5 默认值 3）；每份建一行并
-                # 写图鉴 sangvis_capture_collect_info。
-                own = d.setdefault("sangvis_with_user_info", [])
-                coll = d.setdefault("sangvis_capture_collect_info", [])
-                for _ in range(n):
-                    own.append(_new_sangvis_row(d, i))
-                    if str(i) not in coll:
-                        coll.append(str(i))
-                    sangvis_out.append(str(i))
-                got.append({"sangvis": i, "num": n})
-            else:
-                state.add_item(d, i, n)
-                item_out.append("%d-%d" % (i, n))
-                got.append({"item": i, "num": n})
-        gift_echo = ""
-        if not picks and box:
-            # 非自选箱：按礼盒表的奖包 id 发（gift_id 列），数量 = open_num
-            gid = int(box[3] or 0)
-            if gid:
-                gift_echo = "%d-%d" % (gid, open_num)
-                got += _grant_prize(d, gid, open_num)
-        return {"got": got, "equip_ids": equip_out, "gun_id": gun_out,
-                "item_ids": ",".join(item_out), "skin": ",".join(str(x) for x in skin_out),
-                "sangvis": ",".join(sangvis_out), "gift": gift_echo}
+        # mutate 对正常返回（含 None）一律保存。校验失败抛出，存档与日志均不写。
+        if _item_num(d, box_id) < n:
+            raise RejectPresent
+        try:
+            pkg = _present_package(d, box_id, box, n, sel)
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise RejectPresent from exc
 
-    res = state.mutate(apply, "Giftbox/open id=%s num=%d sel=%s"
-                       % (box_id, open_num, json.dumps(sel, ensure_ascii=False)))
-    if res is None:
+        state.add_item(d, box_id, -n)
+        _grant_present(d, pkg)
+        reply = {"id": box_id, "icon": "", "name": "", "content": "", "bp": 0,
+                 "gem_pay": 0, "commander_uniform_id": 0, "furniture_id": 0,
+                 "sangvis": "", "vehicle_component": ""}
+        reply.update(pkg)
+        return reply
+
+    try:
+        return state.mutate(apply, "Giftbox/open id=%s num=%d" % (box_id, n))
+    except RejectPresent:
         return {"status": 0}
-    state.log_note("Giftbox/open -> %s" % json.dumps(res["got"], ensure_ascii=False))
-    # Package 形响应（字段口径见 docstring；数组/字符串混排按官方 ex_prize 样本）。
-    # 类型直发：装备/人形=纯 id 数组，道具="id-数量" 逗号串，皮肤/融合=
-    # 纯 id 逗号串。
-    return {
-        "id": int(box_id) if box_id.isdigit() else box_id,
-        "icon": "", "name": "", "content": "",
-        "user_exp": 0, "mp": 0, "ammo": 0, "mre": 0, "part": 0,
-        "gem": 0, "gem_pay": 0, "core": 0, "bp": 0, "bp_pay": 0,
-        "commander_uniform_id": 0, "furniture": [], "furniture_id": 0,
-        "gift": res["gift"],
-        "gun_id": res["gun_id"], "sangvis": res["sangvis"], "fairy_ids": [],
-        "item_ids": res["item_ids"],
-        "equip_ids": res["equip_ids"],
-        "coins": "", "skin": res["skin"], "vehicle_component": "", "chip": [],
-    }
 
 
 @handler("Giftbox/checkOverTime")

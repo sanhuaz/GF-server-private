@@ -111,6 +111,16 @@ final class Payload {
                     "data/cdn/android3060/IeCFN684l2BHOO6X7kBvTSpbTIVE79DtzAkfLYf27N8eMQ9IMkoLUjANdZuH7aVresourcespine.ab",
                     "data/cdn/android3060/MpM51TlAsb8g242hlZMcm9fbsd9BItX4KLvi2yyL0zaVLarnUm8Mqlv4qJgzDAltcharactercommander.ab"));
 
+    // 仅保留本机热补丁对应的两项。证书、Python、其他 CODE_EXTRA 始终按 APK 更新。
+    private static boolean keepLocal(File dir, String rel) {
+        if (!rel.equals("data/cdn/ResConfigLocal") &&
+                !rel.equals("data/cdn/android3060/b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch.ab")) {
+            return false;
+        }
+        File file = new File(dir, rel);
+        return new File(dir, ".keep-local-resources").isFile() && file.isFile() && file.length() > 0;
+    }
+
     private Payload() {
     }
 
@@ -248,7 +258,7 @@ final class Payload {
             }
             deleteTree(tmp);
         }
-        // 无论 sha 是否变化，结束时设备上的 24 项 CODE_EXTRA 都必须与代码包一致，
+        // 除显式保留的两项本地资源外，设备上的 CODE_EXTRA 必须与代码包一致，
         // 旧资源卷残留的旧名文件也必须清理干净。
         repairExtrasIfNeeded(ctx, dir);
     }
@@ -391,6 +401,16 @@ final class Payload {
             bad.addAll(new TreeSet<>(CODE_EXTRA));
         }
 
+        // 索引读取失败时也只排除本地补丁，证书仍需修复并复验。
+        for (Iterator<String> it = bad.iterator(); it.hasNext();) {
+            String rel = it.next();
+            if (keepLocal(dir, rel)) {
+                AppLog.i("保留本地热补丁：" + rel);
+                it.remove();
+            }
+        }
+        if (bad.isEmpty()) return "已保留本地热补丁，其他项与代码包一致";
+
         File parent = dir.getParentFile();
         if (parent == null) {
             throw new IOException("定位不到 " + dir + " 的父目录，无法创建修复临时目录");
@@ -481,6 +501,7 @@ final class Payload {
             if (!f.getName().endsWith(".py") && !CODE_EXTRA.contains(relNorm)) {
                 continue;
             }
+            if (keepLocal(dir, relNorm)) continue;
             File out = new File(dir, rel);
             File outParent = out.getParentFile();
             if (outParent != null && !outParent.exists() && !outParent.mkdirs()) {
@@ -589,6 +610,9 @@ final class Payload {
                 if (e.isDirectory()) {
                     //noinspection ResultOfMethodCallIgnored
                     out.mkdirs();
+                    continue;
+                }
+                if (keepLocal(dir, out.getCanonicalPath().substring(base.length()).replace(File.separatorChar, '/'))) {
                     continue;
                 }
                 File parent = out.getParentFile();

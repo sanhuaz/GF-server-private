@@ -676,6 +676,14 @@ def extract_into(tar, dest_root, log, allow=None):
     路径穿越/非法成员名同样抛 FetchError（不让原始 ValueError 漏给用户）。
     """
     dest_abs = Path(dest_root).resolve()
+    # 基础卷从 android3060 起写，增量包从服务端根写。与 Payload 的两项精确白名单一致。
+    root = server_root_of(dest_abs) if dest_abs.name == "android3060" else dest_abs
+    protected = set()
+    if (root / ".keep-local-resources").is_file():
+        protected = {
+            root / "data/cdn/ResConfigLocal",
+            root / "data/cdn/android3060/b8cda06cd1530368cc826d447442e1f7cd67f4f6asset_textlpatch.ab",
+        }
     count = 0
     total = 0
     for member in tar:
@@ -695,6 +703,9 @@ def extract_into(tar, dest_root, log, allow=None):
             target.mkdir(parents=True, exist_ok=True)
             continue
         if not member.isfile():
+            continue
+        if target in protected and target.is_file() and target.stat().st_size > 0:
+            log("保留本地热补丁：" + target.name)
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         src = tar.extractfile(member)

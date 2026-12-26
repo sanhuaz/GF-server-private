@@ -6,9 +6,10 @@ import random
 import re
 
 import state
+from .common import _rb_tick
 
 from .common import _gun_max_hp
-from .common import l1, stc, handler, _arg_int, _game_config_int, _save_mails, mails_content, _gun_row_by_id, _career_int, _fi_int, BASE, _stc_zip_rows, _item_num, _merge_package, _package, _grant_package, _quest_period_ends, _quest_ensure_period, _quest_tick, _bj_day_start
+from .common import l1, stc, handler, _arg_int, _game_config_int, _save_mails, mails_content, _client_mails, _gun_row_by_id, _career_int, _fi_int, BASE, _stc_zip_rows, _item_num, _merge_package, _package, _grant_package, _quest_period_ends, _quest_ensure_period, _quest_tick, _bj_day_start
 
 
 # ------------------------------------------------- 载具实例键归一（Index/index）
@@ -684,7 +685,7 @@ def _gun_row_type(row):
 
 
 def roll_gun(mp, ammo, mre, part, input_level=0, build_heavy=0,
-             costs=None, rate_target=None):
+             costs=None, rate_target=None, *, tier_notes=None):
     """按 GFTool 骨架滚一个人形（5005 表）。
 
     2026-11-16 逻辑重写（用户拍板，骨架取自 iop.js）：
@@ -802,9 +803,12 @@ def roll_gun(mp, ammo, mre, part, input_level=0, build_heavy=0,
     # 档位落盘：logcat 会被重启清空，复核要能从 content/player/l1.changes.log
     # 直接 grep tier=1/2/3。input_level 只能证明客户端发了档位，证明不了
     # 服务端真的按哪一档出货，所以把 tier 单独写一行到持久日志。
-    state.log_note("develop tier formula=%s lv=%s heavy=%s tier=%s -> gun=%s rank=%s"
-                   % (formula["id"], lv, heavy,
-                      heavy_tier if heavy else "-", pick[0], pick[10]))
+    note = "develop tier formula=%s lv=%s heavy=%s tier=%s -> gun=%s rank=%s" % (
+        formula["id"], lv, heavy, heavy_tier if heavy else "-", pick[0], pick[10])
+    if tier_notes is None:
+        state.log_note(note)
+    else:
+        tier_notes.append(note)  # 锚定多槽仍可能整单拒绝，由调用方在提交后记录。
     return pick[0]
 
 
@@ -963,14 +967,12 @@ def develop_multi_gun(uid, req):
     costs 不是档位：5068 dt=2 的七行四元组按枪种区分，同枪种只有一行。
 
     响应契约（RequestBatchDevelopGun::SuccessJsonHandleData，meta 94913，
-    本轮 `dis_one.py 94913` + `lit_slot.py --scan 94913` 复核）：**dict 根**，
-    唯一被读的键是 `gun_ids`：
+    本轮 `dis_one.py 94913` + `lit_slot.py --scan 94913` 复核）：
       · 非快速（[0x44]=isQuick != 1）：循环 developNum 次（0x27dd58c 取
         [x27+0x48]），逐个读 `gun_ids[i]['id']`(Int) 与 `gun_ids[i]['slot']`
         (Int) → DevelopAction(0x28=gunId / 0x1c=slotId)；
-      · 快速（isQuick == 1）：按 `gun_ids.Count` 循环，读
-        `gun_ids[i]['gun_with_user_add']['gun_with_user_id']`(Int64) 与
-        `['gun_id']`(Int32) 建 Gun；并按
+      · 快速（isQuick == 1）：根数组逐行读 `gun_with_user_add` 内的
+        `gun_with_user_id`、`gun_id` 字符串，转 Int64、Int32 建 Gun；并按
         `set_quickDevelop(quick - developNum*qi)` 本地扣（qi = type==2 时
         special_develop_quickInput=10，否则 1；94913 0x27dd51c/0x27dd77c）。
     该端点**不走 CheckONE**（94913 全量 661 行反汇编 grep
@@ -979,15 +981,23 @@ def develop_multi_gun(uid, req):
 
     记账：四资源 × developNum + 人形制造契约 item 1 × developNum（与客户端
     本地 msub 同口径）；快速分支产物立即落 gun_with_user_info 并扣 item 3
-    × developNum。出池复用 `roll_gun(..., build_heavy=heavy, costs=单件成本)`。
+    × developNum × qi。出池复用 `roll_gun(..., build_heavy=heavy, costs=单件成本)`。
     """
+    if not isinstance(req, dict):
+        req = {}
     num = _arg_int(req.get("build_multi"), 1)
     if num is None:
         num = _arg_int(req.get("developNum"), 1)
     if num is None:
         num = 1
     num = max(1, min(10, num))
-    per = _multi_costs(req)
+    # 保留 costs 首个字典覆盖顶层的规则，在 int() 截断小数或接受 bool 前筛掉非法成本。
+    raw = req.get("costs")
+    if isinstance(raw, list):
+        raw = next((row for row in raw if isinstance(row, dict)), None)
+    costs = {**req, **raw} if isinstance(raw, dict) else req
+    per = _multi_costs({k: costs[k] for k in state.WALLET_KEYS
+                        if type(costs.get(k)) in (int, str)})
     total = {k: v * num for k, v in per.items()}
     lv = _arg_int(req.get("input_level"), 0)
     lv = 0 if lv is None else max(0, lv)
@@ -995,25 +1005,26 @@ def develop_multi_gun(uid, req):
     heavy = _arg_int(req.get("build_heavy"), 0)
     heavy = 0 if heavy is None else max(0, heavy)
     qi = max(1, _game_config_int("special_develop_quickInput", 10)) if heavy else 1
+    tier_notes = []
+
+    class _MultiDevelopReject(Exception):
+        pass
+
     def apply(d):
         if min(per.values()) <= 0:
-            return {"why": "invalid-costs", "built": [], "qrows": []}
+            raise _MultiDevelopReject("invalid-costs")
         slots = _multi_gun_slots(d, num)
         if slots is None:
-            return {"why": "slot-range", "built": [], "qrows": []}
-        # 快速分支要先扣 item 3 × num 才能直接出货：契约不足整单拒绝，
+            raise _MultiDevelopReject("slot-range")
+        # 快速分支预检 item 3 × num × qi：契约不足整单拒绝，
         # 不能先落行再「持有点到为止」（旧实现会白送整单）。
         if quick and not _develop_quick_ok(d, num * qi):
-            return {"why": "no-quick-contract:%d>%d"
-                           % (num * qi, _item_num(d, QUICK_DEVELOP_ITEM)),
-                    "built": [], "qrows": [], "slots": slots}
-        ok, why = _wallet_payable(d, total)
-        if not ok:
-            return {"why": why, "built": [], "qrows": [], "slots": slots}
+            raise _MultiDevelopReject("no-quick-contract")
+        if not _wallet_payable(d, total)[0]:
+            raise _MultiDevelopReject("no-resource")
         # 人形制造契约 item 1 × num：不足整单拒绝（旧实现直接扣成负数）
-        cok, cwhy = _contract_payable(d, 1, num)
-        if not cok:
-            return {"why": cwhy, "built": [], "qrows": [], "slots": slots}
+        if not _contract_payable(d, 1, num)[0]:
+            raise _MultiDevelopReject("no-contract")
         state.add_wallet(d, mp=-total["mp"], ammo=-total["ammo"],
                          mre=-total["mre"], part=-total["part"])
         state.add_item(d, 1, -num)
@@ -1022,8 +1033,14 @@ def develop_multi_gun(uid, req):
         now = state.now()
         built = []
         for s in slots:
-            gid = roll_gun(per["mp"], per["ammo"], per["mre"], per["part"],
-                           input_level=lv, build_heavy=heavy, costs=dict(per))
+            try:
+                gid = roll_gun(per["mp"], per["ammo"], per["mre"], per["part"],
+                               input_level=lv, build_heavy=heavy, costs=dict(per),
+                               tier_notes=tier_notes)
+            except Exception as exc:
+                raise _MultiDevelopReject("pool") from exc
+            if type(gid) is not int or gid <= 0:
+                raise _MultiDevelopReject("pool")
             built.append((s, gid))
             pending[str(s)] = str(gid)
             acts[:] = [a for a in acts if str((a or {}).get("build_slot")
@@ -1041,16 +1058,24 @@ def develop_multi_gun(uid, req):
             # 快速分支：客户端直接按响应建 Gun 对象，服务端必须真落行，
             # 且 gun_with_user_id 与本地行 id 一致（下次全量同步才对得上）。
             for s, gid in built:
-                grow = _new_gun_row(d, gid)
-                d.setdefault("gun_with_user_info", []).append(grow)
-                _gun_collect_add(d, gid)
-                qrows.append((s, grow))
+                try:
+                    grow = _new_gun_row(d, gid)
+                    instance = str(grow["id"])
+                    if not instance.isdecimal() or int(instance) <= 0 or grow["gun_id"] != str(gid):
+                        raise ValueError("invalid gun instance")
+                    d.setdefault("gun_with_user_info", []).append(grow)
+                    _gun_collect_add(d, gid)
+                except Exception as exc:
+                    raise _MultiDevelopReject("pool") from exc
+                qrows.append(grow)
                 pending.pop(str(s), None)
             acts[:] = [a for a in acts if str((a or {}).get("build_slot")
                                               or (a or {}).get("slot"))
                        not in set(str(s) for s, _g in built)]
-            # 契约已在整单预检时确认够扣 num 张（见上方 no-quick-contract 分支）
-            paid, _ok = _pay_quick_item(d, num * qi) if qrows else (0, True)
+            # 同一把锁内已预检，按重型倍率扣满。
+            paid, ok = _pay_quick_item(d, num * qi)
+            if not ok or paid != num * qi:
+                raise _MultiDevelopReject("no-quick-contract")
             # 客户端本地 set_quickDevelop(quick - developNum*qi)：qi 在 type==2
             # （重型）时取 special_develop_quickInput，否则 1。服务端只在存档
             # 里已有该字段时同步扣（缺字段不凭空造，见 open）。
@@ -1061,62 +1086,25 @@ def develop_multi_gun(uid, req):
                 except (TypeError, ValueError):
                     cur = 0
                 u["quickDevelop"] = str(max(0, cur - num * qi))
-            return {"why": "", "built": built, "qrows": qrows,
-                    "slots": slots, "paid_item3": paid, "qi": qi}
-        return {"why": "", "built": built, "qrows": [], "slots": slots}
+        return built, qrows
 
-    res = state.mutate(
-        apply, "Gun/developMultiGun n=%s costs=%s heavy=%s quick=%s lv=%s"
-               % (num, total, heavy, quick, lv))
-    if not isinstance(res, dict):
-        res = {"why": "err", "built": [], "qrows": [], "slots": []}
-    if res.get("why"):
-        state.log_note("Gun/developMultiGun 未落账 n=%s costs=%s 原因=%s"
-                       % (num, total, res["why"]))
+    try:
+        built, qrows = state.mutate(
+            apply, "Gun/developMultiGun n=%s costs=%s heavy=%s quick=%s lv=%s"
+                   % (num, total, heavy, quick, lv))
+    except _MultiDevelopReject as exc:
+        return {"_multi_develop_error": str(exc)}
+    for note in tier_notes:
+        state.log_note(note)
     print("[develop] Gun/developMultiGun n=%s per=%s heavy=%s quick=%s lv=%s "
-          "-> %s %s" % (num, per, heavy, quick, lv, res.get("built"),
-                        res.get("why")), flush=True)
-    gun_ids = []
-    if res.get("why"):
-        # 兜底：数组长度必须 >= developNum（94913 非快速分支按 developNum
-        # 直接 get_Item(i)，短数组必抛），产物 id=0 表示本单未落账。
-        for s in (res.get("slots") or [0] * num)[:num]:
-            gun_ids.append({"id": 0, "slot": int(s or 0)})
-        while len(gun_ids) < num:
-            gun_ids.append({"id": 0, "slot": 0})
-    elif quick:
-        for s, grow in res.get("qrows") or []:
-            gid = int(grow.get("gun_id") or 0)
-            # 两个字段都必须是 **JSON 字符串**：94913 0x27dd81c/0x27dd880 对
-            # `gun_with_user_id` 与 `gun_id` 都调 JsonData::op_Explicit（string
-            # 重载，随后 Convert::ToInt64 / ToInt32）。给 int 会抛
-            # `InvalidCastException: Instance of JsonData doesn't hold a string`
-            # （2026-11-17 实机 crashlog 证）。口径同 _gun_develop_resp:11024。
-            gun_ids.append({
-                "id": gid, "slot": int(s),
-                "gun_with_user_add": {"gun_with_user_id": str(grow.get("id")),
-                                      "gun_id": str(gid)}})
-    else:
-        for s, gid in res.get("built") or []:
-            gun_ids.append({"id": int(gid), "slot": int(s)})
-    d = state.load()
+          "-> %s" % (num, per, heavy, quick, lv, built), flush=True)
     if quick:
-        # 快速分支响应根 = **数组**（94913 0x27dd478：isQuick==1 时先把响应根
-        # 当数组取 Count，再逐项读 json[i]["gun_with_user_add"]["gun_with_user_id"]
-        # 与 ["gun_id"]；根若是对象，json[0] 取到的是 gun_ids 数组 →
-        # LitJson EnsureDictionary 抛 InvalidOperationException → 界面不刷新）。
-        # 长度必须 = developNum；未落账项给 gun_with_user_id "0" / gun_id 0
-        # （与下方非快速兜底的 id=0 同口径：表示本单未扣款未出枪）。
-        qlist = []
-        for row in gun_ids:
-            gwa = row.get("gun_with_user_add")
-            if not isinstance(gwa, dict):
-                gwa = {"gun_with_user_id": "0", "gun_id": "0"}
-            qlist.append({"gun_with_user_add": gwa})
-        while len(qlist) < num:
-            qlist.append({"gun_with_user_add": {"gun_with_user_id": "0",
-                                                "gun_id": "0"}})
-        return qlist
+        # 94913 0x27dd478：快速根数组，两个 ID 均为字符串，否则 LitJson 转换失败。
+        return [{"gun_with_user_add": {"gun_with_user_id": str(row["id"]),
+                                       "gun_id": row["gun_id"]}}
+                for row in qrows]
+    gun_ids = [{"id": gid, "slot": s} for s, gid in built]
+    d = state.load()
     return {"gun_ids": gun_ids,
             "develop_act_info": d.get("develop_act_info", []),
             "outhouse_establish_info": d.get("outhouse_establish_info", []),
@@ -1351,6 +1339,7 @@ def establish_build_finish(uid, req):
                         state.add_res(d, gem=-need)
                     else:
                         state.add_res(d, coin1=-need)
+                        _rb_tick(d, "consume_build_coin", n=need)
                 frows = d.setdefault("furniture_with_user_info", [])
                 nid = max([int(x.get("id") or 0) for x in frows]
                           + [int(d.get("furniture_id_seq") or 0)]) + 1
@@ -1364,6 +1353,7 @@ def establish_build_finish(uid, req):
                 _refresh_dorm_meta(d)
                 ex = _explore_info(d)
                 ex["pets"] = list(ex.get("pets") or []) + inst
+                _rb_tick(d, "adopt_pet", n=len(inst))
                 # 与 _grant_package 同口径：客户端 GetPackage 逐元素读
                 # dorm_with_user_id / furniture_id，纯 int 会抛
                 # JsonData not a dictionary（2026-10-14 实机定案）。
@@ -1399,82 +1389,150 @@ def establish_build_finish(uid, req):
 
 
 # ---------------------------------------------------------------- 自己的名片设置
-# 这 6 个端点没有抓到响应样本（URL 表 static+0x1f0..0x250 有请求名，方法体
-# 未逐一逆向），按本地移植写端点惯例回空 ack；数据全部落 L1 user_friend_info，
-# Friend/usercard（自己）与后续 Friend/list 的「自己」名片即读这里。
-def _friend_profile_set(field, value_fn):
-    """把一个名片字段写进 L1 user_friend_info（字段不存在则新建）。"""
-    def apply(d):
+# 506 先校验 CheckONE，再按请求参数更新本地名片。拒绝时不要返回成功 ACK。
+def _save_profile(route, edit):
+    with state._lock:
+        d = state.load()
         fi = d.get("user_friend_info")
         if not isinstance(fi, dict):
             fi = d["user_friend_info"] = {}
-        val = value_fn(fi)
-        if val is not None:
-            fi[field] = val
-        return fi.get(field)
-    return state.mutate(apply, "Friend/set%s 写 user_friend_info.%s"
-                        % (field.capitalize(), field))
+        error = edit(d, fi)
+        if error:
+            return {"__raw_text__": "error:202|" + error}
+        state.save(d, route)
+    return []
 
 
 @handler("Friend/setCard")
 def friend_set_card(uid, req):
-    """设置名片卡（card_id；兼容 card/home_bg 等别名）。回空 ack。"""
-    cid = _fi_int(req.get("card_id") or req.get("card")
-                  or req.get("id"), 0)
-    _friend_profile_set("card_id", lambda fi: cid)
-    return []
+    """头像、名片、主页背景和头像框一起保存，0 是有效选择。"""
+    def apply(d, fi):
+        for field in ("headpic_id", "card_id", "homebg_id", "frame_id"):
+            value = req.get(field)
+            if field == "card_id" and value is None:
+                value = req.get("card", req.get("id"))
+            if value is not None:
+                fi[field] = str(_fi_int(value, fi.get(field, 0)))
+    return _save_profile("Friend/setCard", apply)
 
 
 @handler("Friend/setDorm")
 def friend_set_dorm(uid, req):
-    """设置主页/宿舍展示背景（homebg_id/dorm_id 都接受）。回空 ack。"""
-    bg = _fi_int(req.get("homebg_id") or req.get("home_bg_id")
-                 or req.get("dorm_id") or req.get("bg_id"), 0)
-    _friend_profile_set("homebg_id", lambda fi: bg)
-    if req.get("dorm_id") is not None:
-        _friend_profile_set("dorm_id",
-                            lambda fi: _fi_int(req.get("dorm_id"), 0))
-    return []
+    def apply(d, fi):
+        if "dorm_id" in req:
+            fi["dorm_id"] = str(_fi_int(req["dorm_id"], 0))
+        for key in ("homebg_id", "home_bg_id", "bg_id"):
+            if key in req:
+                fi["homebg_id"] = str(_fi_int(req[key], 0))
+                break
+    return _save_profile("Friend/setDorm", apply)
 
 
 @handler("Friend/setTeam")
 def friend_set_team(uid, req):
-    """设置名片展示梯队（team_info 行数组）。回空 ack。"""
+    """team_id 指向实际梯队。group_id 是昼/夜展示位，两个位置都可以展示铁血。"""
+    def apply(d, fi):
+        tid, group = req.get("team_id"), req.get("group_id")
+        if type(tid) is not int or tid <= 0 or type(group) is not int or group not in (1, 2):
+            return "请选择有效的梯队和展示位。"
+        # 沿用官方 L1 的展示字段和字符串类型，不把锁定、弹粮等仓库状态复制到名片。
+        fields = ("id", "user_id", "gun_id", "gun_exp", "gun_level", "location", "position",
+                  "pow", "hit", "dodge", "rate", "skill1", "skill2", "number", "equip1",
+                  "equip2", "equip3", "favor", "skin", "soul_bond", "if_modification")
+        guns = []
+        for g in _rows_of(d, "gun_with_user_info"):
+            if _fi_int(g.get("team_id")) != tid:
+                continue
+            if _fi_int(g.get("id")) <= 0 or _fi_int(g.get("gun_id")) <= 0:
+                return "梯队成员已变化，请重新选择。"
+            row = {k: str(_fi_int(g.get(k))) for k in fields}
+            row.update(group_id=str(group), gun_with_user_id=row["id"],
+                       zone_id=str(g.get("zone_id") or fi.get("f_zoneid") or "0"))
+            guns.append(row)
+        slots = [_fi_int(g.get("location")) for g in guns]
+        if len(set(slots)) != len(slots) or any(not 1 <= i <= 5 for i in slots):
+            return "梯队槽位异常，请重新编队。"
+        guns.sort(key=lambda g: int(g["location"]))
+        fairies = [dict(f, group_id=str(group), fairy_with_user_id=str(f["id"]))
+                   for f in _rows_of(d, "fairy_with_user_info")
+                   if guns and _fi_int(f.get("team_id")) == tid and _fi_int(f.get("id")) > 0]
+        sangvis = []
+        for team in _rows_of(d, "sangvis_team_with_user_info"):
+            if _fi_int(team.get("team_id")) != tid:
+                continue
+            pool = {str(s["id"]): s for s in _rows_of(d, "sangvis_with_user_info") if s.get("id")}
+            members = team.get("info") or {}
+            if not isinstance(members, dict):
+                return "融合势力梯队已变化，请重新选择。"
+            for slot, info in members.items():
+                if not isinstance(info, dict):
+                    return "融合势力梯队已变化，请重新选择。"
+                sid = str(info.get("sangvis_with_user_id") or 0)
+                if sid == "0":
+                    continue
+                if sid not in pool or not 1 <= _fi_int(slot) <= 9:
+                    return "融合势力梯队已变化，请重新选择。"
+                sangvis.append(dict(pool[sid], group_id=str(group), location=str(slot),
+                                    position=str(info.get("position") or 0), sangvis_with_user_id=sid))
+        if bool(guns) == bool(sangvis):
+            return "梯队为空或编队冲突，请重新选择。"
+        for key, rows in (("team_info", guns), ("fairy_info", fairies), ("sangvis_info", sangvis)):
+            default_group = 2 if key == "sangvis_info" else 1
+            fi[key] = [r for r in _rows_of(fi, key)
+                       if _fi_int(r.get("group_id"), default_group) != group] + rows
+    if "team_id" in req or "group_id" in req:
+        return _save_profile("Friend/setTeam", apply)
+    # 保留旧成员数组入口。
     rows = req.get("team_info") or req.get("teams") or req.get("guns")
     if isinstance(rows, list):
         me = _self_friend_uid(state.load())
         clean = [_gun_row(x, user_id=me, group_id=1, idx=i)
                  for i, x in enumerate(rows) if isinstance(x, dict)]
-        _friend_profile_set("team_info", lambda fi: clean)
-    return []
+        return _save_profile("Friend/setTeam", lambda d, fi: fi.update(team_info=clean))
+    return {"__raw_text__": "error:202|请选择展示梯队。"}
 
 
 @handler("Friend/setIntro")
 def friend_set_intro(uid, req):
-    """设置签名（intro）。回空 ack。"""
     text = str(req.get("intro") if req.get("intro") is not None
                else req.get("comment") or "")
-    _friend_profile_set("intro", lambda fi: text)
-    return []
+    return _save_profile("Friend/setIntro", lambda d, fi: fi.update(intro=text))
 
 
 @handler("Friend/setMedal")
 def friend_set_medal(uid, req):
-    """设置展示勋章（medal / medal_list）。回空 ack。"""
-    rows = req.get("medal") or req.get("medal_list") or []
-    if isinstance(rows, dict):
-        rows = [rows]
-    _friend_profile_set("medal", lambda fi: rows if isinstance(rows, list)
-                        else [])
-    return []
+    """506 发整数数组，读取名片时需要包含时间和数量的行。"""
+    def apply(d, fi):
+        rows = req.get("medal", req.get("medal_list"))
+        if rows is None and len(req) == 1:
+            rows = next(iter(req.values()))
+        if isinstance(rows, dict):
+            rows = [rows]
+        if not isinstance(rows, list):
+            return "请重新选择勋章。"
+        owned = {_fi_int(r.get("medal_id") or r.get("id")): r
+                 for r in _rows_of(d, "medal_with_user_info") + _rows_of(fi, "medal_with_user")}
+        medals = []
+        for row in rows:
+            if isinstance(row, dict):
+                medals.append(row)
+            elif type(row) is int and row > 0 and row in owned:
+                medals.append(dict(owned[row], id=row))
+            else:
+                return "请重新选择已获得的勋章。"
+        fi["medal"] = medals
+    return _save_profile("Friend/setMedal", apply)
 
 
 @handler("Friend/setMedalIsVisible")
 def friend_set_medal_visible(uid, req):
-    """设置勋章可见性（medal_is_visible 0/1）。回空 ack。"""
-    vis = _fi_int(req.get("medal_is_visible") or req.get("is_visible"), 1)
-    _friend_profile_set("medal_is_visible", lambda fi: vis)
-    return []
+    vis = req.get("medal_is_visible", req.get("is_visible"))
+    if vis is None and len(req) == 1:
+        vis = next(iter(req.values()))
+    if vis not in (0, 1, "0", "1"):
+        return {"__raw_text__": "error:202|请重新选择勋章可见性。"}
+    return _save_profile("Friend/setMedalIsVisible",
+                         lambda d, fi: fi.update(medal_is_visible=str(int(vis))))
 
 
 # ================================================================ M31 剩余端点收口
@@ -2364,7 +2422,7 @@ def index_accomplish_weekly_quest(uid, req):
     ShowDailyWeekPointReward/界面刷新；以前恒发 0 导致差值 0 → 回调早退 →
     点了没反应（重进面板才变）。10605 是官方 weekly_accumulation 道具
     （5000 表），值 = 本周已领任务累计（每日 +5 / 每周 +40）。
-    battlepass_pt_item / mail_list 仍不发（奖励已直接入库）。
+    battlepass_pt_item 下发当期总值。奖励已直接入库，不发 mail_list。
 
     幂等：data/quest_claim_ledger.json 的 weekly 桶先查后发；账本只记
     daily/weekly，生涯仍走 data/career_claim_ledger.json（不搬、不双写）。
@@ -2376,7 +2434,9 @@ def index_accomplish_weekly_quest(uid, req):
             "weekly": _quest_claim_block(uid, "weekly"),
             "accomplish_quest_list": [int(x) for x in made]}
     if made or already:
-        resp["weekly_accumulation"] = int(_weekly_accum_value(state.load()))
+        d = state.load()
+        resp["weekly_accumulation"] = int(_weekly_accum_value(d))
+        resp["battlepass_pt_item"] = _bp_pt_view(d)
     return resp
 
 
@@ -2404,7 +2464,7 @@ def index_accomplish_daily_quest(uid, req):
     同口径）。客户端拿它与本地 +0x3c 比较，变大才把差值写 request+0x3c
     （week_add_point）并触发 ShowDailyWeekPointReward；以前恒发 0，差值 0
     导致回调早退、界面不刷新（2026-12-15 设备实证点领后 UI 不动）。
-    battlepass_pt_item / mail_list 不发。
+    battlepass_pt_item 下发当期总值。奖励已直接入库，不发 mail_list。
 
     每日奖励与周期：5188 行奖励列当前全 0，奖励实际在 prize_id=8308 指向的
     5079 行（item_ids 10605-5,10606-5），由 _quest_row_package 一并展开。
@@ -2418,7 +2478,9 @@ def index_accomplish_daily_quest(uid, req):
             "daily": _quest_claim_block(uid, "daily"),
             "accomplish_quest_list": [int(x) for x in made]}
     if made or already:
-        resp["weekly_accumulation"] = int(_weekly_accum_value(state.load()))
+        d = state.load()
+        resp["weekly_accumulation"] = int(_weekly_accum_value(d))
+        resp["battlepass_pt_item"] = _bp_pt_view(d)
     return resp
 
 
@@ -2432,16 +2494,16 @@ def index_accomplish_all_quests(uid, req):
     响应是聚合包（SuccessJsonHandleData VA 0x27eabc0）：daily / weekly 两个
     **对象**（客户端各自只在其上取 accomplish_quest_list → UpdateAcomplishList
     → int 数组），另有 weekly_accumulation / battlepass_pt_item / mail_list
-    （本实现不发 battlepass_pt_item/mail_list；顶层 weekly_accumulation 在
-    有实领时发 int 新总数，B2.4）。顶层不展开 daily/weekly 的键：两块都有
+    （实领和重放均发当期 pt，实领时另发 int 周活跃总值，不发 mail_list）。
+    顶层不展开 daily/weekly 的键：两块都有
     refresh_count / end_time / progress / accomplish_quest_list，展开会互相覆盖。
 
     生涯**不**并进来：生涯领奖走 Index/QuickGetQuestsResourceInMails +
     data/career_claim_ledger.json，两本账不共用，避免同一任务被两条路径
     各发一次。
     """
-    made_d, pkg_d, _al_d = _quest_claim_run(uid, {}, "daily", claim_all=True)
-    made_w, pkg_w, _al_w = _quest_claim_run(uid, {}, "weekly", claim_all=True)
+    made_d, pkg_d, already_d = _quest_claim_run(uid, {}, "daily", claim_all=True)
+    made_w, pkg_w, already_w = _quest_claim_run(uid, {}, "weekly", claim_all=True)
     if made_d or made_w:
         state.log_note("任务奖励直发 all daily=%s weekly=%s"
                        % (made_d, made_w))
@@ -2453,51 +2515,75 @@ def index_accomplish_all_quests(uid, req):
             "daily": _quest_claim_block(uid, "daily", as_array=True),
             "weekly": _quest_claim_block(uid, "weekly", as_array=True),
             "accomplish_quest_list": made}
-    if made_d or made_w:
-        # 客户端 RequestCompleteAllQuests::SuccessJsonHandleData 同样读顶层
-        # weekly_accumulation（get_Int）算差值刷新活跃度（B2.4）。
-        resp["weekly_accumulation"] = int(_weekly_accum_value(state.load()))
+    if made or already_d or already_w:
+        d = state.load()
+        resp["battlepass_pt_item"] = _bp_pt_view(d)
+        if made:
+            resp["weekly_accumulation"] = int(_weekly_accum_value(d))
     return resp
+
+
+def _guide_course(doc):
+    bits = doc.get("course") if isinstance(doc, dict) else None
+    if not isinstance(bits, list) or not bits:
+        raise ValueError("course")
+    if any(type(x) not in (int, bool, str) or x not in (0, 1, "0", "1")
+           for x in bits):
+        raise ValueError("course bit")
+    return [int(x) for x in bits]
+
+
+def _sync_guide(req, route):
+    """两个进度入口共用。普通同步只推进，清档/导入不经此接口。"""
+    raw = req.get("guide")
+    # 与 state.mutate 用同一把 RLock，拒绝和重放不触发 save。
+    with state._lock:
+        d = state.load()
+        info = d.get("guide_info")
+        if info is None:
+            info = {}
+        if not isinstance(info, dict):
+            return ""
+        cur = str(info.get("guide") or "")
+        if raw is None or raw == cur:
+            return cur
+        try:
+            doc = json.loads(cur) if cur else {}
+            old = _guide_course(doc) if cur else []
+            new = _guide_course(json.loads(raw) if isinstance(raw, str) else raw)
+        except (ValueError, TypeError, RecursionError):
+            state.log_note("%s 拒绝引导格式" % route)
+            return cur
+
+        # 3.0600 上报 221 位。仅兼容已见的初始短档和长档，保留长档尾部。
+        if old and len(old) != len(new) and not (
+                len(new) == 221 and len(old) in (93, 247)):
+            state.log_note("%s 拒绝引导长度 %d -> %d" % (route, len(old), len(new)))
+            return cur
+        merged = old + [0] * max(0, len(new) - len(old))
+        for i, bit in enumerate(new):
+            merged[i] |= bit
+        gain = sum(merged) - sum(old)
+        # 按实际新增位计数，防止用回退抵消。即使只差最后一位也拒绝填满。
+        if all(new) or all(merged[:221]) or gain > max(8, len(new) // 3):
+            state.log_note("%s 拒绝异常整组置1 old=%d new=%d gain=%d"
+                           % (route, sum(old), sum(new), gain))
+            return cur
+        if not gain and old:
+            return cur
+        doc["course"] = merged
+        result = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+        info["user_id"] = info.get("user_id") or state.ui(d).get("id")
+        info["guide"] = result
+        d["guide_info"] = info
+        state.save(d, "%s 引导新增 %d 位" % (route, gain))
+        return result
 
 
 @handler("Index/guide")
 def index_guide(uid, req):
-    """引导进度同步（PC 抓包 12 次：每次进游戏都发）。
-
-    无离线契约证据：PC 抓包 body 是 outdatacode 密文（sign 在客户端会话里，
-    pcap 已按约定清理）；安卓侧 CommonGuideController::RequestSetGuideInfo
-    （midx 57631）的方法体在磁盘上是反作弊密文，反汇编不出指令。
-    按 L1 guide_info 的实测形状落账：{"user_id": <uid>, "guide": "<JSON 串>"}
-    ——设备样本里 guide 是**字符串**，内容是 {"course":[1,1,…]}。
-
-    请求：guide 若给字符串直接用；若给对象/数组则序列化成串；没给则只读。
-    响应：{"guide": <当前串>}（客户端即使只 Contains 取值也不会踩空）。
-    """
-    cur = ""
-    d = state.load()
-    gi = d.get("guide_info")
-    if isinstance(gi, dict):
-        cur = str(gi.get("guide") or "")
-
-    raw = req.get("guide")
-    if isinstance(raw, (dict, list)):
-        try:
-            raw = json.dumps(raw, ensure_ascii=False)
-        except (TypeError, ValueError):
-            raw = ""
-    if isinstance(raw, str) and raw and raw != cur:
-        def apply(l1d):
-            info = l1d.setdefault("guide_info", {})
-            if not isinstance(info, dict):
-                info = l1d["guide_info"] = {}
-            info["user_id"] = info.get("user_id") or state.ui(l1d).get("id")
-            info["guide"] = raw
-            return len(raw)
-
-        res = state.mutate(apply, "Index/guide %dB" % len(raw))
-        state.log_note("Index/guide 更新 %dB -> %s" % (len(raw), res))
-        cur = raw if isinstance(res, int) else cur
-    return {"guide": cur}
+    """guide 为 JSON 串或对象。始终返回当前持久化的 JSON 串。"""
+    return {"guide": _sync_guide(req, "Index/guide")}
 
 
 # ================================================================ Index 族 28 条补齐（2026-11-19）
@@ -2555,8 +2641,8 @@ def _index_has_unread_mail():
     "0"/"1" 字符串（本档 30 封实测全部为 "0"；Index/getOneMail
     handlers.py:2619 读信时置 "1"）。
     """
-    for m in mails_content():
-        if isinstance(m, dict) and str(m.get("if_read") or "") != "1":
+    for m in _client_mails(mails_content()):
+        if str(m.get("if_read") or "") != "1":
             return True
     return False
 
@@ -2964,25 +3050,20 @@ def index_mod_name(uid, req):
     落账：user_info.name 与 user_friend_info.name 同步写（本档实测两处同名
     '水木艚泥'；自己的名片读 user_friend_info，同 Friend/set* 族
     handlers.py:28811 起口径）。空串/非字符串不落库（不拿坏值覆盖名字）。
-    **不扣改名卡**：改名道具 id 与计费口径未取证，宁可不扣。
-    接线：需由接线脚本把 'Index/modName' 加进 gfserver.PLAIN_ACK_ROUTES。
+    506 的 renameCard 枚举值为 13，成功回调扣一张。拒单不进成功回调。
     """
-    name = req.get("new_name")
-    if not isinstance(name, str) or not name.strip():
-        state.log_note("Index/modName new_name=%r 非法，不落库" % (name,))
-        return []
-    name = name.strip()
-
-    def apply(d):
-        state.ui(d)["name"] = name
-        fi = d.get("user_friend_info")
-        if not isinstance(fi, dict):
-            fi = d["user_friend_info"] = {}
-        fi["name"] = name
-        return name
-
-    state.mutate(apply, "Index/modName name=%r" % name)
-    return []
+    def apply(d, fi):
+        name = req.get("new_name")
+        if not isinstance(name, str) or not name.strip():
+            return "请输入有效的名称。"
+        name = name.strip()
+        if name == state.ui(d).get("name"):
+            return "名称未变化。"
+        if _item_num(d, 13) < 1:
+            return "改名卡不足。"
+        state.add_item(d, 13, -1)
+        state.ui(d)["name"] = fi["name"] = name
+    return _save_profile("Index/modName", apply)
 
 
 @handler("Index/noticeRead")
@@ -3278,28 +3359,9 @@ def index_set_user_name(uid, req):
 
 @handler("Index/sevenAttendance")
 def index_seven_attendance(uid, req):
-    """新手七日签到。**信封 = 标准 JSON**。
-
-    证据来源：
-      · 路由：tools/_simrecon_requrls_map.out:446 `static+0xdf8
-        'Index/sevenAttendance'`（另有 MissionCountFunctionSwitch @0xe00 共用
-        同一 slot 0x7a2d3c8，本轮 grep 实跑两行都看到）；
-      · 字面量 seven_attendance_info / seven_attendance_duration /
-        seven_attendance_days 存在（litgrep idx 18205 / 20218 / 20372）；
-      · 同族 Index/attendance 已回 seven_attendance_info: []
-        （handlers.py:4111，本轮读源码确认），并在 apply 里维护
-        user_record.seven_attendance_days / seven_period_start
-        （handlers.py:4085-4095）。
-    响应：{"seven_attendance_info": [], "seven_attendance_days": <真实值>}。
-      · 列表回空 = 无七日签到活动行（本档 L1 没有活动期配置，回空比编造行
-        安全：客户端按 Count 遍历，空表不构造）；
-      · seven_attendance_days 取 user_record 真实值（"1,2,3" 这类逗号串），
-        不编造；
-      · **seven_attendance_duration 不回**：字面量存在，但语义（活动总天数？
-        剩余秒数？）与取值口径都未取证，按契约不编造字段值。
-    ⚠ 契约 confidence=medium：若实机发现客户端对该路由读的是对象
-    （{seven_attendance_info: {...}}）而非数组，按 crashlog 定形。
-    """
+    """七日补给进度。客户端按登录日数量解锁，按 type=14 邮件存在性显示可领。"""
+    from .battle_settle import _settle_seven_login_now
+    _settle_seven_login_now()
     rec = l1().get("user_record") or {}
     return {"seven_attendance_info": [],
             "seven_attendance_days": str(rec.get("seven_attendance_days") or "")}
@@ -3405,6 +3467,17 @@ def index_update(uid, req):
     return {}
 
 
+def _first_squad_roster(d):
+    """仅在普通 1-1 已胜、1-2 尚未胜的教学阶段同步编队所需的真实库存。"""
+    wins = {str(r.get("mission_id")) for r in d.get("mission_with_user_info") or []
+            if isinstance(r, dict) and str(r.get("mission_id")) in ("5", "6")
+            and int(r.get("win_counter") or 0) > 0}
+    if wins != {"5"}:
+        return {}
+    return {"gf_guide_roster": d.get("gun_with_user_info") or [],
+            "gf_guide_contracts": _item_num(d, 1)}
+
+
 @handler("Index/home")
 def home(uid, req):
     """主界面数据（schema 取自 gfport 0137 样本，411KB）。
@@ -3413,6 +3486,16 @@ def home(uid, req):
     Badge.UpdateBadge 上空引用（crashlog 实证）。index_getmaillist 就是
     手机端的邮件列表数据源。
     """
+    # 2026-12-20 成就回首页强制结算：先按官方阈值更新进度/完成ID，并把本次
+    # 新完成成就奖励加入 mail.json；后面构造 index_getmaillist 时就会带上新信，
+    # 客户端 RefreshRewardMail 才可在回主界面时立即弹出。
+    try:
+        import achievement_system as _ach
+        _ach.on_home(uid)
+    except Exception:
+        # 成就算账失败不能把主界面打成 500；写日志便于真机诊断，保留既有 home。
+        import traceback
+        state.log_note("achievement home sync failed: " + traceback.format_exc()[-800:])
     _settle_mail_path()          # 卡琳娜每日复位 + 格琳娜每日答谢邮件
     settle_simulation_daily_now()  # 模拟作战票每日补到 12（_settle_mail_path 已含，留显式入口）
     settle_simulation_missions_now()  # 模拟作战 mission 行播种（缺 5235 行/trial uid 不写盘）
@@ -3438,6 +3521,8 @@ def home(uid, req):
         energy = (0, int((d.get("user_record") or {}).get(
             "last_energy_recover_time") or 0))
         base_res = (0, 0, 0, 0)
+    from .quest import _career_snapshot
+    d, _, visible_mails = _career_snapshot()
     u = d["user_info"]
     return {
         "recover_mp": base_res[0], "recover_ammo": base_res[1],
@@ -3474,30 +3559,46 @@ def home(uid, req):
         # 前线协议 pt：按当期口径下发（10606 = 当期 pt，见 _bp_pt_view），
         # 与 Battlepass/index、服务端 _bp_level 同口径，换期后等级从 0 起。
         "battlepass_pt_item": _bp_pt_view(d),
-        "index_getmaillist": mails_content(),
+        "index_getmaillist": visible_mails,
+        **_first_squad_roster(d),
+        # 自律作战到期后，客户端的首页刷新要靠这份运行行判断“有到点任务”
+        # 并发起 Automission/finishAutomission。此前只在 Index/index 和
+        # Start/Finish 响应里带它，Index/home 不带：从战斗/其他页面回大厅
+        # 时首页拿不到最新状态，直到进入作战列表才结算（2026-12-20 真机）。
+        # 这里只回真实运行行，不提前删行/发奖；让客户端按正常协议结算，
+        # 避免服务端私自清行后客户端无法展示结算面板。
+        "auto_mission_act_info": d.get("auto_mission_act_info", []),
         "push_message_list": [],
     }
 
 
-def _attendance_period():
+def _attendance_date(ts):
+    import datetime
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone(datetime.timedelta(hours=8)))
+
+
+def _attendance_month(ts):
+    import calendar
+    now = _attendance_date(ts)
+    days = calendar.monthrange(now.year, now.month)[1]
+    first = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    last = now.replace(day=days, hour=23, minute=59, second=59, microsecond=0)
+    return first, last
+
+
+def _attendance_period(first, last):
     """当月签到表（M17.2 用户口径：按一个月的日期排，不再用 STC 的 4×7 档期）。
 
-    一周 = 从当月 1 日起每 7 天一格块；块内第 1 天 = 100 核心、第 4 天 = 1000
-    钻石、第 5 天 = 戒指（道具 7）、第 7 天 = **黑卡 ×3**（道具 43，宿舍-采购-黑卡
-    兑换人形装扮用的那张；原先发的是真核面具 100297），其余天沿用原 STC 七天奖励
-    （弹药/口粮/零件/装备/采购币/铁血币）。返回按日期升序的行列表，一行一天。"""
-    import calendar
-    import datetime
-    now = datetime.datetime.fromtimestamp(state.now())
-    ndays = calendar.monthrange(now.year, now.month)[1]
-    first = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    last = now.replace(day=ndays, hour=23, minute=59, second=59)
+    从当月 1 日起每 7 天一轮。STC attendance_info 只有 type2 活动档期，
+    这里按现有 type1 月签规则生成当月全部日期，一行一天。"""
+    start_time = first.strftime("%Y-%m-%d %H:%M:%S")
+    end_time = last.strftime("%Y-%m-%d %H:%M:%S")
     rows = []
-    for d in range(1, ndays + 1):
+    for d in range(1, last.day + 1):
         row = {"day": str(d),
-               "start_time": first.strftime("%Y-%m-%d %H:%M:%S"),
-               "end_time": last.strftime("%Y-%m-%d %H:%M:%S"),
-               "attendance_type": "2"}
+               "start_time": start_time,
+               "end_time": end_time,
+               "attendance_type": "1"}
         idx = ((d - 1) % 7) + 1          # 一周内的第几天（1..7）
         # 只放**非空**字段：客户端 AttendanceInfo..ctor 对 prize_id/gun_id 等
         # 走 Int64.Parse，给空串会抛 FormatException（M17 实证：整格空白）。
@@ -3520,29 +3621,24 @@ def _attendance_period():
 
 
 def _grant_attendance(d, row):
-    """发当日签到奖励（STC 行 → 钱包/钻石/核心/道具）。"""
-    wallet = {}
-    for k in ("mp", "ammo", "mre", "part"):
-        v = int(float(row.get(k) or 0))
-        if v:
-            wallet[k] = v
-    if wallet:
-        state.add_wallet(d, **wallet)
-    res = {}
-    for k in ("gem", "core"):
-        v = int(float(row.get(k) or 0))
-        if v:
-            res[k] = v
-    if res:
-        state.add_res(d, **res)
-    for tok in str(row.get("item_ids") or "").split(","):
-        if "-" not in tok:
-            continue
-        iid, num = tok.split("-", 1)
-        try:
-            state.add_item(d, int(iid), int(num))
-        except ValueError:
-            pass
+    """按 AttendanceInfo 构造器二选一，非零 prize_id 优先于行内奖励。"""
+    from .common import _int_csv, _item_chunks, _prize_all_row
+
+    pid = int(row.get("prize_id") or 0)
+    if pid:
+        # 5079 的七列投影缺 bp_pay，不能用它结清整格。
+        row = _prize_all_row(pid)
+        if not row or "bp_pay" not in row or "item_ids" not in row:
+            raise ValueError("incomplete attendance prize %d" % pid)
+    pkg = dict(row, gun_id=_int_csv(row.get("gun_id")))
+    _grant_package(d, pkg)
+    # 2702 同时给道具 10603 和演习体力。通用发包只处理前者。
+    bp_pay = int(pkg.get("bp_pay") or 0)
+    if bp_pay:
+        state.add_res(d, bp_pay=bp_pay)
+    if any(iid == 43 for iid, _ in _item_chunks(pkg.get("item_ids"))):
+        from .social import _sync_blackcard_mirror
+        _sync_blackcard_mirror(d)
 
 
 def _attendance_all_rows():
@@ -3562,65 +3658,121 @@ def _attendance_all_rows():
     return rows
 
 
+def _attendance_progress(rec, day_start, ym):
+    """返回本月已领数 N、下次可签时间 T 和今日是否可领。只读，异常时保留证据。"""
+    def number(key):
+        value = rec.get(key)
+        if value is None or value == "":
+            return 0
+        # 不把坏值、浮点数或布尔值当作新档的零，时间须能由 506 的有符号整数表示。
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value):
+            value = int(value)
+        return value if type(value) is int and 0 <= value <= 2147483647 else -1
+
+    count = number("attendance_type1_day")
+    claimed = number("attendance_claim_day")
+    next_time = number("attendance_type1_time")
+    marker = rec.get("attendance_claim_ym")
+    if count == claimed == next_time == 0 and marker in (None, ""):
+        return 0, 0, True
+
+    # 旧档 T 是次日零点。先减一天再判月份，否则上月最后一次领取会占用本月第一格。
+    if claimed == 0 and next_time > 86400:
+        claimed = next_time - 86400
+    blocked = max(0, count), max(0, next_time), False
+    if (count <= 0 or not 0 < claimed <= day_start or _bj_day_start(claimed) != claimed
+            or next_time not in (0, claimed + 86400)):
+        return blocked
+    previous = _attendance_date(claimed)
+    previous_ym = previous.strftime("%Y-%m")
+    # 按领取月份验证 N，不能先按本月天数截断上月的 31，也不能清除不可信的旧月记录。
+    if count > previous.day or marker not in (None, "", previous_ym):
+        return blocked
+    next_time = claimed + 86400
+    if previous_ym != ym:
+        return 0, next_time, True
+    return count, next_time, claimed < day_start
+
+
+def _attendance_display_day(count, days, next_time, end):
+    """506 勾选 d < P 或 (T > E 且 P == 1)。P 仅用于响应，永不写进 L1。"""
+    if count <= 0:
+        return 0
+    if count >= days and next_time > end:
+        return 1
+    # 仅异常满格且缺少跨月 T 时用 D+1，保留全勾而不伪造下次可签时间。
+    return min(count, days) + 1
+
+
+def prepare_attendance_login(text):
+    """仅投影登录回包的 P/T，不改缓存原文或存档，不提前签入。"""
+    data = json.loads(text)
+    rec = data.get("user_record")
+    if not isinstance(rec, dict):
+        rec = data["user_record"] = {}
+    day_start = _bj_day_start(state.now())
+    first, last = _attendance_month(day_start)
+    count, next_time, _ = _attendance_progress(rec, day_start, first.strftime("%Y-%m"))
+    cursor = _attendance_display_day(count, last.day, next_time, int(last.timestamp()))
+    for key, value in (("attendance_type1_day", cursor), ("attendance_type1_time", next_time)):
+        rec[key] = value if type(rec.get(key)) is int else str(value)
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
 @handler("Index/attendance")
 def attendance(uid, req):
     """每日签到（M17 真数据版）。
 
-    响应键（反汇编 RequestAttendanceInfoHandle + AttendanceInfo::.ctor）：
-    attendance_typeN 是**数组**，项内才有 attendantN 列表 +
-    attendance_typeN_day/_time；顶层另有 attendantN。空数组 = 不构造
-    AttendanceInfo（构造器会对项取字典键，类型错会抛 → 强制重登）。
+    原生回调从顶层 attendance_typeN 数组逐行建格，进度另读顶层 attendantN 对象。
 
-    领取语义：当日首次调用发放**当天日期那一格**的奖励（月表，一行一天），
+    领取语义：当日首次调用发放本月累计进度的下一格，断签不跳格，
     并把 user_record.attendance_type1_time 推到次日 00:00（北京）——客户端
     Data::NeedsAttendance 用它判"当天是否还需要弹签到窗"，所以当天只弹一次。
     活动签到（type2）按用户要求下线，回空列表。"""
-    rows2 = _attendance_period()
+    from .battle_settle import _settle_seven_login_now
+    _settle_seven_login_now()
 
     def apply(d):
-        rec = d.setdefault("user_record", {})
-        now = state.now()
-        day_start = _bj_day_start(now)
-        import datetime as _dt
-        date_no = _dt.datetime.fromtimestamp(now).day   # 当月第几天
-        day = date_no
-        granted = False
-        if rows2 and rec.get("attendance_claim_day") != str(day_start):
-            _grant_attendance(d, rows2[min(len(rows2), date_no) - 1])
-            rec["attendance_type1_day"] = str(date_no)
-            granted = True
-        rec["attendance_claim_day"] = str(day_start)
-        # **关键**：Data::NeedsAttendance 的判据是
-        #     if (UserRecord.attendance_type1_time > now) return false;
-        # 即这两个字段存的是"**下一次**可签时间"（真实样本是 00:00 整点），不是上次
-        # 领取时间。领完当天把它推到次日 00:00（北京）→ 当天再登录不弹窗；
-        # 到了新的一天它 <= now → 弹一次。
-        rec["attendance_type1_time"] = str(day_start + 86400)
-        rec["attendance_type2_time"] = str(day_start + 86400)
-        # 月表口径：本期锚点 = 当月 1 日 00:00，已签日子 = 1..今天。
-        month_start = day_start - (date_no - 1) * 86400
-        if int(float(rec.get("seven_period_start") or 0)) != month_start:
-            rec["seven_period_start"] = str(month_start)
-        rec["seven_attendance_days"] = ",".join(
-            str(i) for i in range(1, date_no + 1))
-        return day, int(float(rec.get("attendance_type1_time") or 0)), granted
+        # 进锁后只取一次时间，避免跨月时把上月表与本月领取日拼在一起。
+        day_start = _bj_day_start(state.now())
+        first, last = _attendance_month(day_start)
+        ym = first.strftime("%Y-%m")
+        rows = _attendance_period(first, last)
+        rec = d.get("user_record")
+        if rec is None:
+            rec = d["user_record"] = {}
+        if not isinstance(rec, dict):
+            return 0, 0, 0, rows, {}
+        count, next_time, eligible = _attendance_progress(rec, day_start, ym)
+        signed = 0
+        if eligible and count < len(rows):
+            _grant_attendance(d, rows[count])
+            count += 1
+            signed = count
+            next_time = day_start + 86400
+            rec.update(attendance_type1_day=str(count), attendance_claim_day=str(day_start),
+                       attendance_claim_ym=ym, attendance_type1_time=str(next_time),
+                       attendance_type2_time=str(next_time))
+        cursor = _attendance_display_day(count, len(rows), next_time, int(last.timestamp()))
+        return signed, cursor, next_time, rows, rec
 
-    day, last, granted = state.mutate(apply, "Index/attendance")
-    if granted:
-        state.log_note("Index/attendance granted day=%d" % day)
+    # state.mutate 会无条件保存。同一把锁内仅在实际签入时提交月签与奖励。
+    with state._lock:
+        data = state.load()
+        signed, cursor, next_time, all_rows, rec_now = apply(data)
+        if signed:
+            state.save(data, "Index/attendance")
+    if signed:
+        state.log_note("Index/attendance granted day=%d" % signed)
     # 形状（反汇编 RequestAttendanceInfoHandle 逐字节对照）：
     #   attendance_typeN  = LIST，逐项 → new AttendanceInfo(项)
     #   attendantN        = **DICT**（顶层，未加 Contains 保护被直接 get_Item
     #                       → 回数组会抛 "Instance of JsonData is not a dictionary"
     #                       把整个处理器打断 = 格子全空，M17 实证）
     #   项内键 = day/start_time/end_time/attendance_type/[prize_id]，与 STC 列同名。
-    # seven_* 是**每日签到**的进度：RequestAttendanceInfoHandle 会读
-    #   seven_type/seven_start_time/seven_spend_point/seven_attendance_days 写进
-    #   UserRecord，必须回真实值（月表口径：锚点=当月 1 日，已签=1..今天）。
+    # seven_* 属于七日补给，不能用月签日期覆盖活动起点和登录天数。
     # 活动签到（期间限定，attendance_type2）按用户要求**下线**：回空列表，客户端
     #   的 type2 分支有 Count>=1 保护 → 不构造、左侧"活动签到"入口也随之消失。
-    all_rows = rows2
-    rec_now = l1().get("user_record") or {}
 
     def _num(key, default=0):
         try:
@@ -3628,17 +3780,17 @@ def attendance(uid, req):
         except (TypeError, ValueError):
             return default
 
-    return {"attendance_info": all_rows, "seven_attendance_info": [],
+    return {"gf_signed_day": signed,
+            "attendance_info": all_rows, "seven_attendance_info": [],
             "list": all_rows, "listAttendanceInfo": all_rows,
             "user_record_up": {},
             "seven_type": _num("seven_type", 3),
-            "seven_start_time": _num("seven_period_start",
-                                     _num("seven_start_time", 1641484800)),
+            "seven_start_time": _num("seven_start_time", 1641484800),
             "seven_spend_point": rec_now.get("seven_spend_point", "0"),
             "seven_attendance_days": str(rec_now.get("seven_attendance_days") or ""),
             "attendance_type1": all_rows,
-            "attendant1": {"attendance_type1_day": _num("attendance_type1_day", day),
-                           "attendance_type1_time": _num("attendance_type1_time", last)},
+            "attendant1": {"attendance_type1_day": cursor,
+                           "attendance_type1_time": next_time},
             "attendance_type2": [],
             "attendant2": {}}
 
@@ -3671,3 +3823,40 @@ def fetter_org_info(uid, req):
         resp["org_info_with_user"] = d["org_info_with_user"]
     return resp
 
+def prepare_battlepass_login(text):
+    """只改登录副本。506 先后从背包和协议读同一物品，均需当期总值。"""
+    d = json.loads(text)
+    # Index/index 最后一个登录响应钩子。仅移除 L1 副本中的服务端生涯账。
+    d.pop("_career_quests", None)
+    view = d["battlepass_pt_item"] = _bp_pt_view(d)
+    amount = view["10606"]
+    for it in d.get("item_with_user_info") or []:
+        if str(it.get("item_id")) == "10606":
+            it["number"] = amount
+            break
+    else:
+        # 旧档有积分却缺物品行时，给客户端已有键覆盖逻辑补一行。
+        if int(amount) > 0:
+            d.setdefault("item_with_user_info", []).append({
+                "id": state.next_id(d, "item_with_user_info"), "item_id": "10606",
+                "number": amount, "last_recover_time": "0"})
+    return json.dumps(d, ensure_ascii=False, separators=(",", ":"))
+
+
+def prepare_adjutant_login(text):
+    """Supply a roster-based default only when the user has no saved selection."""
+    import json
+    d = json.loads(text)
+    multi = d.get("user_adjutant_multi") or {}
+    rec = d.get("user_record") or {}
+    if multi.get("single") or multi.get("combined") or rec.get("adjutant_multi") or rec.get("adjutant"):
+        return text
+    guns = [g for g in d.get("gun_with_user_info") or [] if isinstance(g, dict)
+            and str(g.get("gun_id")).isascii() and str(g.get("gun_id")).isdigit() and int(g["gun_id"]) > 0]
+    if not guns:
+        return text
+    gun = min(guns, key=lambda g:(str(g.get("team_id"))!="1",str(g.get("location"))!="1"))
+    row = dict(index="0",target_type="1",target_id=str(gun["gun_id"]),skin_id=str(gun.get("skin") or 0),
+               is_sexy="0",mod=str(gun.get("if_modification") or 0),background="0",adjutant_skin="0")
+    d["user_adjutant_multi"] = {"single":[row],"combined":[]}
+    return json.dumps(d,ensure_ascii=False,separators=(",",":"))

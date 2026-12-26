@@ -11,7 +11,7 @@ import state
 
 from .common import _advance_gun_exp, _item_num, _stc_rows
 from .common import l1, stc, handler, _cache, _lock, _save_mails, _prize_package, _item_chunks, _merge_package, _mi_int, _req_int, _quest_tick, _stc_zip_rows, _fi_int, _first_int, _gun_collect_add, _mi_int_first, _mi_str, _new_gun_row, _split_ids
-from .common import _ensure_plain_ack, _arg_int, _package, _grant_package, mails_content, _game_config_int, _stc_objs, _prize_all_row, BASE, STC_DIR
+from .common import _ensure_plain_ack, _arg_int, _package, _grant_package, mails_content, _client_mails, _game_config_int, _stc_objs, _prize_all_row, BASE, STC_DIR, add_commander_experience
 from .battle import _battle_settle_log, _note_pending_surround
 
 
@@ -1549,6 +1549,13 @@ def _normalize_mission_payload(payload, mid, kind):
     if not isinstance(payload, dict):
         return _mission_payload(mid, kind, _battle_ctx(mid, "abort"),
                                 exp={}, rank=1)
+    if payload.get("gf_story_rows"):
+        # 延迟补投或撤退回放时，活动可能已经关闭，不改写结算缓存。
+        payload = dict(payload)
+        rows = [r for r in payload.pop("gf_story_rows")
+                if not _event_closed(_mi_int(r, "mission_id"))]
+        if rows:
+            payload["gf_story_rows"] = rows
     payload["mission_id"] = (_int(payload.get("mission_id"), int(mid))
                              or int(mid))
     turn = _int(payload.get("turn"), 1)
@@ -1633,6 +1640,8 @@ def _mission_user_row(d, mid):
         "cycle_win_count": "0", "mapped_win_counter": "0",
         "drop_item_count": "", "intensify_item": "",
     }
+    if not row["user_id"]:
+        row["user_id"] = str(state.ui(d).get("user_id") or "")
     rows.append(row)
     return row
 
@@ -1778,9 +1787,7 @@ def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key,
             # 该裁定的依据（0x233de38 段反汇编：客户端无条件把响应 user_exp
             # 加到 UserInfo.Exp，旧断言「单场下发会双计」的依据被推翻）见
             # bbf4f75 的 commit message。
-            user = state.ui(d)
-            user["experience"] = str(int(user.get("experience") or 0)
-                                     + int(exp.get("user_exp") or 0))
+            add_commander_experience(d, exp.get("user_exp") or 0)
             hit["user"] = int(exp.get("user_exp") or 0)
             by_id = gun_exp_by_id or {}
             for g in d.get("gun_with_user_info") or []:
@@ -1788,7 +1795,7 @@ def _credit_battle_exp(mid, exp, gun_ids, fairy_row, spot, enemy_died, unit_key,
                     add = int(by_id.get(str(g.get("id")),
                                          exp.get("gun_exp") or 0))
                     old = _mi_int(g, "gun_exp", 0)
-                    add = _advance_gun_exp(g, add)
+                    add = _advance_gun_exp(g, add, d)
                     hit["gun"][str(g.get("id"))] = add
         if fid:
             rows = d.get("fairy_with_user_info") or {}
@@ -1865,6 +1872,7 @@ def _finish_battle(mid):
         "team_spots": {}, "withdrawn_team_ids": [], "lost_team_ids": [],
         "hostages": [], "hostage_reported": False,
         "enemy_kills": 0, "killed_enemy_teams": [],
+        "ach_killed_enemy_iids": [],
         "captured_spots": [], "ally_captured_spots": [],
         # 未下发的占领变化（见 _settle_spot_capture）：结算后必须清，
         # 否则下一局第一次 startTurn 会把上一局的点位当成"本局刚占领"下发。
@@ -1875,6 +1883,7 @@ def _finish_battle(mid):
         "pending_surround": [],
         # 规格 A2：敌方回合移动 from/to 映射随本局清空。
         "enemy_turn_moves": {},
+        "guard_home": {}, "battle_started_ns": 0, "enemy_turn_cache": None,
         "win_spot_start_occupied": False,
         "win_spot_left": False, "gundie_num": 0,
         "mysquad_die_num": 0, "sangvisdie_num": 0, "battle_gun_ids": [],
@@ -2155,17 +2164,208 @@ def _story_progress(mrow):
     return targets, camp + int(bool(advance))
 
 
+def _closed(row):
+    return _mi_int(row, "is_close") == 1
+
+
+def _available(row):
+    return _mi_int(row, "is_open") == 1 and not _closed(row)
+
+
+def _ensure_open(d, mid):
+    row = _mission_user_row(d, mid)
+    if not _closed(row):
+        row.update(is_open="1", is_close="0")
+    return row
+
+
+_EVENT_GRAPH = None
+
+
+def _event_graph():
+    """只缓存表关系，不缓存账号、已获钥匙或管理器开关。"""
+    import event_control
+    global _EVENT_GRAPH
+    missions = _mission_index()
+    if _EVENT_GRAPH and _EVENT_GRAPH[0] is missions:
+        return _EVENT_GRAPH[1]
+    groups = event_control.mission_campaigns()
+    by_camp = {c: k for k, a in groups.items() for c in a["campaigns"]}
+    owner, members, steps, gates, drops = {}, {}, {}, {}, {}
+    for r in missions.values():
+        camp, mid = _mi_int(r, "campaign"), _mi_int(r, "id")
+        if camp not in by_camp or _mi_int(r, "duplicate_type") or _mi_int(r, "if_emergency") != -1:
+            continue
+        owner[mid] = by_camp[camp]
+        members.setdefault(owner[mid], []).append(mid)
+        if r.get("open_mission_keys"):
+            # 5016：分号连接必需项，竖线分隔替代钥匙。
+            gates[mid] = [[(k, int(n)) for k, n in
+                           (p.split(":") for p in term.split("|"))]
+                          for term in r["open_mission_keys"].split(";")]
+        grants = _drop_options(r.get("drop_mission_key"))
+        if grants:
+            drops[mid] = grants
+    entries = {}
+    for key, ids in members.items():
+        group = groups[key]
+        roots = {m for m in group["entries"] if owner.get(m) == key}
+        mapped = {_mi_int(missions[str(m)], "mapped_mission_id") for m in roots} - {0}
+        entries[key] = roots | {m for m in ids if m not in gates
+                                and not missions[str(m)].get("open_mission_items")
+                                and _mi_int(missions[str(m)], "mapped_mission_id") in mapped}
+        # 仅整组没有钥匙、付费门和分支的早期活动按目录分章、章内按 sub。
+        if not any(m in gates or m in drops or missions[str(m)].get("open_mission_items")
+                   or _split_ids(missions[str(m)].get("branch_next_mission_id")) for m in ids):
+            ids.sort(key=lambda m: (group["campaigns"].index(missions[str(m)]["campaign"]),
+                                    missions[str(m)]["sub"]))
+            steps.update(zip(ids, ids[1:]))
+    limits = {}
+    for terms in gates.values():
+        for term in terms:
+            for k, n in term:
+                limits[k] = max(n, limits.get(k, 0))
+    graph = owner, entries, steps, gates, drops, limits
+    _EVENT_GRAPH = missions, graph
+    return graph
+
+
+def _drop_options(raw):
+    # 当前表每个分号段是独立结果，第 3 列为掉落，同段的 | 可同时给多把。
+    # 只采信无额外条件的段，旧式裸 key 等同 key:1。
+    options = []
+    for part in (raw or "").strip(";").split(";"):
+        if part in ("", "0"):
+            continue
+        if not part.startswith("0,0,"):
+            return []
+        options.append({p.split(":")[0]: int(p.partition(":")[2] or 1)
+                        for p in part[4:].split("|")})
+    return options
+
+
+def _guaranteed_items(row):
+    options = _drop_options(row.get("drop_mission_item"))
+    if not options:
+        return {}
+    return {k: min(o[k] for o in options) for k in set.intersection(*map(set, options))}
+
+
+def _selected_options(row, options, reported):
+    # 只接受能与 win_type 的一个完整分组对应的实报，不拿默认补齐的全部 ID 选路。
+    groups = str(row.get("win_type") or "").split("|")
+    if reported and len(groups) == len(options) > 1:
+        matches = [o for group, o in zip(groups, options)
+                   if set(_split_ids(group)) == set(reported)]
+        if len(matches) == 1:
+            return matches
+    return options
+
+
+def _event_closed(mid):
+    if _mi_int(_mission_row(mid), "campaign") >= 0:
+        return False
+    import event_control
+    key = _event_graph()[0].get(int(mid))
+    return key is not None and key not in event_control.open_campaigns()
+
+
+def _event_overlay(d, st):
+    """仅改 Index/index 副本。关闭隐藏已有行，重开保留胜场和实例号。"""
+    import event_control
+    owner, entries, _, gates, _, _ = _event_graph()
+    opened = event_control.open_campaigns(st)
+    rows = d.setdefault("mission_with_user_info", [])
+    if not isinstance(rows, list):
+        return
+    visible = opened | {None}
+    rows[:] = [r for r in rows if not isinstance(r, dict)
+               or owner.get(_mi_int(r, "mission_id")) in visible]
+    have = {_mi_int(r, "mission_id") for r in rows if isinstance(r, dict)}
+    used = {_mi_int(r, "id") for r in rows if isinstance(r, dict)}
+    for key in sorted(opened, key=str):
+        for mid in sorted(entries.get(key, ())):
+            # 默认的附属入口仍有跨活动前置。手动指定的活动允许独立进入首关。
+            if mid not in gates or key in st["campaigns"]:
+                row = _ensure_open(d, mid)
+                if not row.get("user_id"):
+                    row["user_id"] = str(state.ui(d).get("id") or "")
+                if mid not in have:
+                    # 延用独立的响应实例号段，避免和下一次落盘分配的 id 相撞。
+                    rid = 9000000 + mid
+                    while rid in used:
+                        rid += 1
+                    row["id"] = str(rid)
+                    used.add(rid)
+
+
+def _event_progress(d, current=0, reported=()):
+    """共享胜利和登录对账。返回可确认的钥匙增量、满足条件的关卡，不在预检写盘。"""
+    import event_control
+    owner, _, steps, gates, drops, limits = _event_graph()
+    opened = event_control.open_campaigns()
+    current = int(current)
+    missions = _mission_index()
+    saved = d.get("mission_key_with_user_info") or {}
+    keys = dict(saved) if isinstance(saved, dict) else {}
+    delta, certain, targets, touched, blocked = {}, set(), set(), set(), set()
+    for row in d.get("mission_with_user_info") or []:
+        if not isinstance(row, dict) or _closed(row) or _mi_int(row, "win_counter") <= 0:
+            continue
+        mid = _mi_int(row, "mission_id")
+        if owner.get(mid) not in opened or str(row.get("is_open", "1")) == "0":
+            continue
+        r = missions[str(mid)]
+        blocked.update(_split_ids(r.get("close_missions")))
+        if mid in steps and current in (0, mid):
+            targets.add(steps[mid])
+        if mid not in drops:
+            continue
+        options = _selected_options(r, drops[mid], reported if mid == current else ())
+        union = set().union(*options)
+        if current == mid:
+            touched.update(union)
+        for k in set.intersection(*map(set, options)):
+            # 下界取已确认胜场，按实际门槛封顶，不累加回放、同组映射或重登。
+            n = min(limits.get(k, 1), _mi_int(row, "win_counter") * min(o[k] for o in options))
+            if _mi_int(keys, k) < n:
+                keys[k] = delta[k] = str(n)
+        if len(options) > 1:
+            # 10402 等：结果未知，但每种结果都足以满足同一 OR 门，不伪造具体钥匙。
+            certain.add(frozenset(union))
+    for mid, terms in gates.items():
+        if owner[mid] not in opened or mid in blocked:
+            continue
+        if current and not any(k in touched for term in terms for k, _ in term):
+            continue
+        if all(any(_mi_int(keys, k) >= n for k, n in term) or
+               (len(term) > 1 and any(s <= {k for k, n in term if n == 1} for s in certain))
+               for term in terms):
+            targets.add(mid)
+    return delta, targets - blocked
+
+
+def _apply_event_progress(d, delta, targets):
+    if delta:
+        if not d.get("mission_key_with_user_info"):
+            d["mission_key_with_user_info"] = _mission_key_schema()
+        if isinstance(d["mission_key_with_user_info"], dict):
+            d["mission_key_with_user_info"].update(delta)
+    for mid in sorted(targets):
+        _ensure_open(d, mid)
+
+
 def _unlock_next_missions(d, mid):
     targets, new_camp = _story_progress(_mission_row(mid))
     if not targets and not new_camp:
         return []
     mlist = d.setdefault("mission_with_user_info", [])
-    have = {str(r.get("mission_id")) for r in mlist if isinstance(r, dict)}
+    have = {_mi_int(r, "mission_id"): r for r in mlist if isinstance(r, dict)}
     added = []
     for tmid in targets:
-        if str(tmid) not in have:
-            _mission_user_row(d, tmid)
-            have.add(str(tmid))
+        row = have.get(tmid)
+        if not _closed(row) and not _available(row):
+            _ensure_open(d, tmid)
             added.append(tmid)
     # 推进 user_record.mission_campaign
     rec = d.setdefault("user_record", {})
@@ -2221,7 +2421,8 @@ def _grant_main_quest_mail(d, mid, now, reward=None):
         mailed[ident] = 1
         return False
     mail_row = {
-        "id": str(nid), "user_id": uid, "type": DAILY_MAIL_TYPE, "sub_id": "0",
+        # MailType.main，任务页按 sub_id 匹配 main_quest_info.identity。
+        "id": str(nid), "user_id": uid, "type": "10", "sub_id": ident,
         "user_exp": str(int(hit.get("user_exp") or 0)),
         "mp": str(int(hit.get("mp") or 0)),
         "ammo": str(int(hit.get("ammo") or 0)),
@@ -2260,7 +2461,8 @@ def settle_mission_unlocks_now():
 
     def pending(d):
         rows = d.get("mission_with_user_info") or []
-        have = {_mi_int(r, "mission_id") for r in rows if isinstance(r, dict)}
+        have = {_mi_int(r, "mission_id"): r for r in rows if isinstance(r, dict)}
+        campaign = _mi_int(d.get("user_record"), "mission_campaign")
         mailed = d.get("main_quest_mailed") or {}
         # 老存档可能已领取并删除过邮件。只在登录补偿时跳过已收集或持有的人形。
         _, owned = _gun_collect_ids(d)
@@ -2270,28 +2472,94 @@ def settle_mission_unlocks_now():
             if not isinstance(row, dict) or _mi_int(row, "win_counter") <= 0:
                 continue
             mid = _mi_int(row, "mission_id")
-            targets, _ = _story_progress(missions.get(str(mid)))
-            unlock = any(t not in have for t in targets)
+            if _closed(row) or str(row.get("is_open", "1")) == "0":
+                continue
+            targets, advance = _story_progress(missions.get(str(mid)))
+            unlock = advance > campaign or any(
+                not _closed(have.get(t)) and not _available(have.get(t)) for t in targets)
             reward = rewards.get(mid)
             if reward and (mailed.get(reward[0]) or reward[1] in owned):
                 reward = None
             if unlock or reward:
                 yield mid, unlock, reward
 
-    if not any(pending(l1())):
+    def events(d):
+        delta, targets = _event_progress(d)
+        done = {_mi_int(r, "mission_id") for r in d.get("mission_with_user_info") or []
+                if isinstance(r, dict) and (_closed(r) or _available(r))}
+        return delta, {m for m in targets - done if not missions[str(m)].get("open_mission_items")}
+
+    current = l1()
+    if not any(pending(current)) and not any(events(current)):
         return 0
 
     def apply(d):
-        total = 0
+        delta, targets = events(d)
+        _apply_event_progress(d, delta, targets)
+        total = len(delta) + len(targets)
         # 在锁内重新读取当前进度，避免把预检时的关卡写进另一个存档。
         for mid, unlock, reward in list(pending(d)):
             if unlock:
-                total += len(_unlock_next_missions(d, mid))
+                total += max(1, len(_unlock_next_missions(d, mid)))
             if reward and _grant_main_quest_mail(d, mid, state.now(), reward):
                 total += 1
         return total
 
-    return state.mutate(apply, "登录自愈：补解锁主线下一关及首通邮件")
+    return state.mutate(apply, "登录自愈：补解锁主线、活动关与首通邮件")
+
+
+def settle_mission_key_schema_now():
+    """给空 mission-key 表的新号补静态零值骨架。
+
+    客户端用 mission_key_with_user_info 判断主线列表是否已初始化。正常新号
+    从教程拿到初始钥匙；手工清空旧档或官方 PC 导出给新号时，该表可能是
+    缺失、{} 或 []，服务端虽已解锁 mission_with_user_info 的下一关，列表
+    仍显示「情报未解锁」。真实官方样本 的导出就是 []。
+
+    键全集只从 5016 的钥匙掉落/开门定义提取，值统一为未持有 0；不复制任何
+    账号的进度。已有非空表（包括正常老号）不触碰，钥匙计数由客户端回写。
+    """
+    def needs_schema(d):
+        cur = d.get("mission_key_with_user_info")
+        return cur is None or (isinstance(cur, (dict, list)) and not cur)
+
+    if not needs_schema(l1()):
+        return 0
+    keys = _mission_key_schema()
+    if not keys:
+        return 0
+
+    def apply(d):
+        if not needs_schema(d):
+            return 0
+        d["mission_key_with_user_info"] = keys
+        return len(keys)
+
+    return state.mutate(apply, "登录自愈：新号补 mission-key 零值骨架")
+
+
+def _mission_key_schema():
+    try:
+        t = stc("5016") or {}
+        cols = t.get("columns") or []
+        if not cols:
+            cols = ((stc("_table_meta") or {}).get("5016") or {}).get(
+                "columns") or []
+        keys = set()
+        for name in ("drop_mission_key", "open_mission_keys"):
+            try:
+                ci = cols.index(name)
+            except ValueError:
+                continue
+            for row in t.get("rows") or []:
+                if not isinstance(row, (list, tuple)) or ci >= len(row):
+                    continue
+                for tok in re.findall(r"\d+", str(row[ci])):
+                    if int(tok) > 0:
+                        keys.add(tok)
+    except Exception:
+        return {}
+    return {k: "0" for k in sorted(keys, key=int)}
 
 
 def _grant_mission_rewards(d, mid, now):
@@ -2334,7 +2602,7 @@ def _grant_mission_rewards(d, mid, now):
     ledger = _mission_reward_ledger()
     got = ledger.setdefault(uid, {})
     mails = mails_content()
-    # mail.json 缺失时 mails_content() 返回临时空表且 _save_mails() 没有缓存
+    # mail.json 缺失时mails_content() 返回临时空表且 _save_mails() 没有缓存
     # 可写——此时不发奖，否则账本记了、邮件却丢了。
     can_mail = _cache.get("mails") is not None
     if not can_mail:
@@ -2419,7 +2687,10 @@ def _settle_mission_win(mid, ctx, endpoint=""):
     gun_rows = []
     fairy_rows = []
 
+    progress = []
     def apply(d):
+        if _event_closed(mid):
+            return False
         # 本局逐场入账日志（与入账在同一次 L1 写盘里保存，见 _credit_battle_exp）。
         log = d.get("battle_exp_log") or {}
         prefix = "%d:%d:" % (int(mid or 0), seed)
@@ -2428,9 +2699,7 @@ def _settle_mission_win(mid, ctx, endpoint=""):
         fought = bool(entries)
         # 整关面板两笔：user_exp（0x212142c set_Exp）与 free_exp
         # （0x212338c → 0x2123460 set_globalFreeExp），在整关各加一次。
-        user = state.ui(d)
-        user["experience"] = str(int(user.get("experience") or 0)
-                                 + int(full_exp.get("user_exp") or 0))
+        add_commander_experience(d, full_exp.get("user_exp") or 0)
         exp["user_exp"] = int(full_exp.get("user_exp") or 0)
         exp["free_exp"] = _add_free_exp(d, full_exp.get("free_exp") or 0)
         if fought:
@@ -2493,7 +2762,7 @@ def _settle_mission_win(mid, ctx, endpoint=""):
                     add = int(_raw_add or 0)
                 except (TypeError, ValueError):
                     add = 0
-                add = _advance_gun_exp(g, add)
+                add = _advance_gun_exp(g, add, d)
                 gun_rows.append({
                     "gun_id": int(g.get("id") or 0),
                     "exp": add,
@@ -2518,13 +2787,35 @@ def _settle_mission_win(mid, ctx, endpoint=""):
         first_win = _mi_int(row, "win_counter") == 0
         row["counter"] = str(_mi_int(row, "counter") + 1)
         row["win_counter"] = str(_mi_int(row, "win_counter") + 1)
-        # 通关解锁主线/紧急/夜战下一关 + 首次通关发送主线奖励邮件（如 1-1 送司登 MK-2）。
+        # 本关和全部可投递后继都发，包括重打和末关。付费关保留独立扣费入口。
         try:
-            _unlock_next_missions(d, mid)
-            if first_win:
+            mission = _mission_row(mid) or {}
+            targets = None
+            if _mi_int(mission, "campaign") < 0:
+                if int(mid) in _event_graph()[0] and not _closed(row):
+                    _ensure_open(d, mid)
+                    delta, eligible = _event_progress(d, mid, _BATTLE.get("req_win_type_ids"))
+                    targets = {t for t in eligible if not _mission_row(t).get("open_mission_items")}
+                    _apply_event_progress(d, delta, targets)
+                    if first_win:
+                        for iid, qty in _guaranteed_items(mission).items():
+                            state.add_item(d, iid, qty)
+            elif int(mid) in _main_story_index().values() and not _closed(row):
+                _ensure_open(d, mid)
+                _unlock_next_missions(d, mid)
+                targets, _ = _story_progress(mission)
+            if targets is not None:
+                ids = set(targets) | {int(mid)}
+                progress.extend(r for r in d["mission_with_user_info"]
+                                if isinstance(r, dict) and _mi_int(r, "mission_id") in ids
+                                and _available(r))
+        except Exception as err:
+            state.log_note("Mission/unlock failed mid=%s: %s" % (mid, err))
+        if first_win:
+            try:
                 _grant_main_quest_mail(d, mid, state.now())
-        except Exception:
-            pass
+            except Exception as err:
+                state.log_note("Mission/first_win mail failed mid=%s: %s" % (mid, err))
         # 活动关卡通关掉落对应活动代币/勋章（仅对 event_control 开启的活动生效）。
         try:
             import event_control
@@ -2602,6 +2893,12 @@ def _settle_mission_win(mid, ctx, endpoint=""):
                     full_exp.get("free_exp")))
     payload = _mission_payload(mid, "win", ctx, exp=exp, rank=rank,
                                gun_rows=gun_rows, fairy_rows=fairy_rows)
+    if progress:
+        # Lua 对这五个字段读取 JsonData.String，兼容旧档中的 JSON 数字。
+        payload["gf_story_rows"] = [
+            dict(r, **{k: str(_mi_int(r, k)) for k in
+                       ("mission_id", "counter", "win_counter", "is_open", "is_close")})
+            for r in progress]
     _battle_settle_log("win", mid, endpoint, [], "win_rank_%s_%s"
                        % (rank, (ctx or {}).get("reason") or ""))
     _remember_mission_result(mid, "win", payload)
@@ -2612,6 +2909,8 @@ def _settle_mission_win(mid, ctx, endpoint=""):
 def _settle_mission_lose(mid, ctx, endpoint=""):
     """失败结算：只 counter+1；不加经验、不加 win_counter、不升榜。"""
     def apply(d):
+        if _event_closed(mid):
+            return False
         row = _mission_user_row(d, mid)
         row["counter"] = str(_mi_int(row, "counter") + 1)
         return True
@@ -3289,62 +3588,9 @@ def _mission_move_state_resp():
 
 
 def _mission_guide_sync(uid, req):
-    """Mission/guide 的 guide_info 落账，返回当前 guide 串。
-
-    形状与 Index/guide（handlers.py:37100-37136）完全一致：L1 guide_info =
-    {"user_id": <uid>, "guide": "<JSON 串>"}，设备样本里 guide 是**字符串**。
-    之所以复刻而不直接调用 index_guide：本 ask 不允许改既有代码，且这里需要
-    自己的日志标签（"Mission/guide"），避免与 Index/guide 的落账记录混淆。
-
-    只在请求真的带 `guide` 且**通过形状校验**时才写盘；缺键/形状不符时纯读，
-    不会因为该路由的请求体未实证而清掉玩家引导进度。
-
-    形状校验（2026-11-19 补，来自本轮教训）：本路由**没有响应处理方法**，
-    请求体键名也没有任何实证，所以「带 guide 键的任意请求」不能当作可信上报。
-    只有同时满足以下三条才落账，否则只写日志：
-      1. 值能 json.loads 成 **dict**（Index/guide 的实测形状，handlers.py:37107
-         记录 guide 串内容是 {"course":[...]}）；
-      2. 该 dict 含 `course` 且其值是 list；
-      3. 新串长度 >= 当前串长度（引导进度只前进不后退，短串必然是坏上报）。
-    这三条都不引入新字段值，只是「拒绝把玩家进度改小/改成异形」的守卫。
-    """
-    cur = ""
-    d = state.load()
-    gi = d.get("guide_info")
-    if isinstance(gi, dict):
-        cur = str(gi.get("guide") or "")
-
-    raw = req.get("guide")
-    if isinstance(raw, (dict, list)):
-        try:
-            raw = json.dumps(raw, ensure_ascii=False)
-        except (TypeError, ValueError):
-            raw = ""
-    if isinstance(raw, str) and raw and raw != cur:
-        try:
-            parsed = json.loads(raw)
-        except (TypeError, ValueError):
-            parsed = None
-        ok = (isinstance(parsed, dict)
-              and isinstance(parsed.get("course"), list)
-              and len(raw) >= len(cur))
-        if not ok:
-            state.log_note("Mission/guide 拒绝落账：形状/长度不符（%dB -> %dB）"
-                           % (len(cur), len(raw)))
-            return cur
-
-        def apply(l1d):
-            info = l1d.setdefault("guide_info", {})
-            if not isinstance(info, dict):
-                info = l1d["guide_info"] = {}
-            info["user_id"] = info.get("user_id") or state.ui(l1d).get("id")
-            info["guide"] = raw
-            return len(raw)
-
-        res = state.mutate(apply, "Mission/guide %dB" % len(raw))
-        state.log_note("Mission/guide 更新 %dB -> %s" % (len(raw), res))
-        cur = raw if isinstance(res, int) else cur
-    return cur
+    """与 Index/guide 共用同一份进度和写入保护。"""
+    from .index import _sync_guide
+    return _sync_guide(req, "Mission/guide")
 
 
 @handler("Mission/abortBreakout")
@@ -3525,18 +3771,12 @@ def mission_guide(uid, req):
         idx228 'MissionGuide'（0x728 同槽位重名行疑为 cctor 寄存器复用，未采信）；
       · 信封：类归属 RequestMissionGuide（findmethod.py --all → 仅
         ['.ctor','Request']，**无 SuccessJsonHandleData 也无 SuccessHandleData**）；
-        Request 方法（midx 109883，VA 0x31bf1a4，0xa8B）是标准静态字段空检查
-        + 委托桩，keyscan 109882/109883 均空；真实构造在反作弊加密体里
-        （与 handlers.py:37104 已记录的 CommonGuideController::RequestSetGuideInfo
-        不可反汇编一致）。因无响应处理方法，客户端**不解析响应体**。
-      · 同语义参照：Index/guide（handlers.py:37100-37136），但**不是**同一路由。
-    请求键：无实证；按 Index/guide 的口径容错接受 `guide`（字符串/对象/数组），
-      缺键时纯读不写。
-    响应键：沿用 Index/guide 的 `{"guide": <当前串>}`（客户端不解析，多余键无害）。
-    落账：写 L1 guide_info.{user_id, guide}（与 Index/guide 同一块，见
-      _mission_guide_sync）；写入前过三道形状/长度守卫（见该函数 docstring），
-      不符只记日志、不改盘 —— 本路由请求键未实证，不能让任意 `guide` 键
-      覆盖玩家引导进度（2026-11-19 冒烟测试踩过：14B 坏值曾把 506B 进度冲掉）。
+        旧定位的 VA 不可跨构建套用。3.0600_506 的 CommonGuideController
+        可见 Index/guide 的同步逻辑，不能据此推定 Mission 请求体。
+    请求键：无实证，沿用 Index/guide 的 guide 字符串或对象。
+    响应键：沿用 Index/guide 的 {"guide": <当前串>}。
+    落账：_mission_guide_sync 共用 Index/guide 的格式、长度、增量与整组保护。
+    不接受裸数组。缺键或无效上报只返回当前串。
     """
     return {"guide": _mission_guide_sync(uid, req)}
 
@@ -3593,9 +3833,14 @@ def mission_intelligence_point(uid, req):
                 if _mi_int(r, "campaign") == camp and _mi_int(r, "mapped_mission_id") == group]
 
     def apply(d):
-        have = {str(r.get("mission_id")) for r in d.get("mission_with_user_info") or []
-                if isinstance(r, dict)}
-        missing = [key for key in mids if key not in have]
+        existing = {str(r.get("mission_id")): r for r in d.get("mission_with_user_info") or []
+                    if isinstance(r, dict)}
+        if _closed(existing.get(mid)):
+            return invalid
+        if row.get("open_mission_keys"):
+            if _event_closed(mid) or int(mid) not in _event_progress(d)[1]:
+                return invalid
+        missing = [key for key in mids if not _available(existing.get(key))]
         # 重试或修复旧档的同组缺行时不二次扣费。首次解锁先校验全部道具。
         if len(missing) == len(mids):
             if any(_item_num(d, iid) < qty for iid, qty in costs.items()):
@@ -3603,7 +3848,8 @@ def mission_intelligence_point(uid, req):
             for iid, qty in costs.items():
                 state.add_item(d, iid, -qty)
         for key in missing:
-            _mission_user_row(d, key)
+            if not _closed(existing.get(key)):
+                _ensure_open(d, key)
         return {}
 
     return state.mutate(apply, "Mission/intelligencePoint mid=%s" % mid)
@@ -4676,6 +4922,91 @@ def mission_weak_reset(uid, req):
 
 # ---------------------------------------------------------------- 邮件/羁绊/探索
 
+def _seven_period(d, now):
+    rec = d.get("user_record")
+    if not isinstance(rec, dict):
+        return
+    start = _mi_int(rec, "seven_start_time")
+    kind = _mi_int(rec, "seven_type")
+    end = start + _game_config_int("seven_attendance_duration") * 86400
+    if kind and start > 0 and start <= now < end:
+        return kind, start, end
+
+
+def _seven_day(mail, period, now):
+    """只认本期已开始的补给，旧期邮件不能占用新期同一格。"""
+    if period and str(mail.get("type")) == "14":
+        day = _mi_int(mail, "sub_id")
+        sent = _mi_int(mail, "start_time", period[1])
+        if 1 <= day <= 7 and period[1] <= sent <= now:
+            return day
+
+
+def _settle_seven_login_now(*, issue=True):
+    """登录、月签和邮件页共用一次日切。实际登录日决定解锁数，收据决定是否发奖。"""
+    # l1() 的缓存锁与 state.save 的替换锁不同，不能在锁外预读月签正在写的档。
+    with state._lock:
+        now = state.now()
+        d = state.load()
+        period = _seven_period(d, now)
+        if not period:
+            return
+        kind, start, end = period
+        today = (now - start) // 86400 + 1
+        rec = d["user_record"]
+        old = d.get("seven_login_supply") or {}
+        mails = mails_content(for_update=True)
+        rows = [(m, day) for m in mails if (day := _seven_day(m, period, now))]
+        if not issue and not rows:
+            return
+        if old.get("period") == [kind, start]:
+            days = set(old["days"])
+            paid = set(old["paid"])
+        else:
+            # 老月签会写入 1..当月日期。不能把这串当作已领凭据，更不能据此补发。
+            days = set()
+            if not old and not rec.get("seven_period_start"):
+                days = {int(v) for v in str(rec.get("seven_attendance_days") or "").split(",")
+                        if v.isdigit() and 1 <= int(v) <= today}
+            for m, day in rows:
+                days.add((_mi_int(m, "start_time", start) - start) // 86400 + 1)
+            paid = set()
+        paid.update(day for m, day in rows if str(m.get("if_received")) == "1")
+        dirty = False
+        for m, day in rows:
+            if day in paid and str(m.get("if_received")) != "1":
+                m.update(if_received="1", if_read="1")
+                dirty = True
+        last_id = max([old.get("last_id", 0)] + [_mi_int(m, "id") for m, _ in rows])
+        if issue and today not in days and len(days) < 7:
+            day = len(days) + 1
+            if day not in paid and not any(n == day for _, n in rows):
+                try:
+                    row = next(r for r in stc("seven_attendance_info")
+                               if _mi_int(r, "type") == kind and _mi_int(r, "day") == day)
+                except (OSError, StopIteration):
+                    return
+                pid = _mi_int(row, "prize_id")
+                if pid and not _prize_all_row(pid):
+                    return
+                pkg = _prize_package(pid) if pid else row
+                mail = _mission_reward_mail_row(pid, state.ui(d).get("id"), now, mails, pkg)
+                last_id = max(last_id + 1, int(mail["id"]))
+                mail.update(id=str(last_id), type="14", sub_id=str(day), end_time=str(end - 1))
+                mails.append(mail)
+                dirty = True
+            days.add(today)
+        if dirty:
+            _save_mails()
+        progress = {"period": [kind, start], "days": sorted(days),
+                    "paid": sorted(paid), "last_id": last_id}
+        csv = ",".join(map(str, sorted(days)))
+        if progress != old or rec.get("seven_attendance_days") != csv:
+            d["seven_login_supply"] = progress
+            rec["seven_attendance_days"] = csv
+            state.save(d, "seven login supply")
+
+
 @handler("Index/getMailList")
 def get_mail_list(uid, req):
     """邮件列表（增量拉取）。行 schema 见 samples 里 Index/home 的
@@ -4689,8 +5020,8 @@ def get_mail_list(uid, req):
     InvalidOperationException "Instance of JsonData is not a dictionary"
     （2026-10-09 实机 logcat 实证：它先把响应原文打出来，再在同一帧抛异常）。"""
     _settle_mail_path()          # 卡琳娜每日复位 + 格琳娜每日答谢邮件
-    mails = mails_content()
-    return [m for m in mails if isinstance(m, dict)]
+    from .quest import _career_snapshot
+    return _career_snapshot()[2]
 
 
 def _grant_mail(d, mail):
@@ -4698,7 +5029,26 @@ def _grant_mail(d, mail):
     「领取全部」打成 500 —— 2026-10-14 实机验收：coins='1-1120' 让
     int('1-1120') 抛 ValueError，整次领取失败、客户端一直转圈）。
     返回 True 表示已发奖并置 if_received。"""
+    if str(mail.get("type")) == "21":
+        return False  # 只能由 _career_claim 校验并提交
     try:
+        if str(mail.get("type")) == "14":
+            # 钱包和收据同一次落 L1。先用副本，失败不能污染余额或邮件缓存。
+            import copy
+            now = state.now()
+            period = _seven_period(d, now)
+            day = _seven_day(mail, period, now)
+            book = d.get("seven_login_supply") or {}
+            if (not day or book.get("period") != list(period[:2])
+                    or day > len(book["days"]) or day in book["paid"]
+                    or now > _mi_int(mail, "end_time", period[2])):
+                return False
+            trial = copy.deepcopy(d)
+            if not _grant_mail_inner(trial, dict(mail)):
+                return False
+            trial["seven_login_supply"]["paid"].append(day)
+            d.update(trial)
+            return True
         return _grant_mail_inner(d, mail)
     except (TypeError, ValueError, KeyError, AttributeError) as e:
         state.log_note("_grant_mail 解析失败 mail=%s: %r（跳过该封，不置 if_received）"
@@ -4725,7 +5075,7 @@ def _grant_mail_inner(d, mail):
         if cid in (1, 2, 3):
             state.add_wallet(d, **{"coin%d" % cid: cnt})
         elif cid:
-            state.add_item(d, cid, cnt)
+            state.add_item(d, cid, cnt, source="coins")
     # item_ids 官方口径是 "id-数量,id-数量"（也用 '|' 分隔过）——统一走 _item_chunks，
     # 老实现只按 '|' 切，逗号分隔的官方行会被整段丢掉。
     for iid, cnt in _item_chunks(mail.get("item_ids")):
@@ -4751,10 +5101,15 @@ def _grant_mail_inner(d, mail):
                                   "commander_uniform", "bp_pay")):
         _grant_package(d, extra)
     mail["if_received"] = "1"
+    # 领取附件同时视为已读；否则首页 RefreshRewardMail 仍把它当成未处理的
+    # 奖励来源。单靠这个字段不够（2026-12-20 02:22 真机：置读后仍重复），
+    # 还要在领取勋章邮件后将其从列表移除，见 get_mail_resource。
+    mail["if_read"] = "1"
+    return True
 
 
 def _mail_result(d):
-    mails = mails_content()
+    mails = _client_mails(mails_content(), d)
     as_dict = {str(m.get("id")): m for m in mails if isinstance(m, dict)}
     return {"mail_list": as_dict, "index_getmaillist": mails, "list": mails,
             "item_with_user_info": d.get("item_with_user_info", []),
@@ -4762,21 +5117,77 @@ def _mail_result(d):
             "user_info": state.ui(d)}
 
 
+def _claim_mails(apply, note, mid=None):
+    from .quest import _career_claim, _career_save_mails
+    with state._lock:
+        _settle_seven_login_now(issue=False)
+        d = state.load()
+        mails = mails_content()
+        package = _career_claim(d, mails, mid=mid)
+        changed, removed = apply(d)
+        if changed or package["career_mail_ids"]:
+            state.save(d, note)
+            if changed:
+                _settle_seven_login_now(issue=False)
+                _save_mails()
+            if package["career_mail_ids"]:
+                _career_save_mails(d, list(mails_content(for_update=True)), paid_only=True)
+        return changed, removed, package
+
+
 @handler("Index/getMailResource")
+@handler("Index/getResourceInMail")
 def get_mail_resource(uid, req):
-    """领取单封邮件奖励（{mail_id}）。行落 if_received=1 并持久化 mail.json。"""
-    mid = str(req.get("mail_id") or req.get("id") or "")
+    """领取单封邮件奖励；兼容安卓实际路由名与字段名。
+
+    安卓客户端实抓走 Index/getResourceInMail，body 的邮件 id 键叫
+    mail_with_user_id。与旧版 mail_id 共用同一领取和幂等路径。
+    """
+    mid = str(req.get("mail_id") or req.get("mail_with_user_id")
+              or req.get("id") or "")
+
+    new_guns = []
 
     def apply(_d):
-        for m in mails_content():
-            if str(m.get("id")) == mid and str(m.get("if_received")) != "1":
-                _grant_mail(_d, m)
-        return True
+        mails = mails_content()
+        changed = False
+        removed = 0
+        for m in list(mails):
+            if str(m.get("id")) != mid:
+                continue
+            if str(m.get("if_received")) != "1":
+                before = len(_d.get("gun_with_user_info") or [])
+                if not _grant_mail(_d, m):
+                    continue
+                for row in (_d.get("gun_with_user_info") or [])[before:]:
+                    new_guns.append(dict(row, gun_with_user_id=str(row["id"])))
+                changed = True
+            # 成就奖励邮件 (type 2)：Index/home 每次都把 mail.json 全量下发。
+            # 若领取过的成就邮件仍留在表里，客户端每次回首页都会重新把它当成
+            # 待领取奖励，再次弹 ShowAchieveReward 并请求 getResourceInMail。
+            # 2026-12-20 真机：解锁成就 自律作战重复弹多次；只设 if_read=1
+            # 不够，领取后把该邮件从列表移除，同一路径才不再请求/弹窗。
+            if str(m.get("type")) == "2":
+                mails.remove(m)
+                removed += 1
+                changed = True
+        return changed, removed
 
-    state.mutate(apply, "Index/getMailResource id=%s" % mid)
-    _save_mails()
+    _, removed, package = _claim_mails(apply, "Index/getMailResource id=%s" % mid, mid)
+    if removed:
+        state.log_note("Index/getMailResource 移除已领取成就邮件 id=%s" % mid)
     d = state.load()
-    return _mail_result(d)
+    result = _mail_result(d)
+    if package["career_mail_ids"]:
+        result.update(package)
+        instances = {g["gun_with_user_id"] for g in package.get("guns", [])}
+        new_guns.extend(dict(r, gun_with_user_id=str(r["id"])) for r in d.get("gun_with_user_info", [])
+                        if _mi_int(r, "id") in instances)
+    if new_guns:
+        # 单封领取只返回本次新增实例，重试已领取邮件不得再创建客户端对象。
+        result["gun_with_user_add_list"] = new_guns
+        result["gun_with_user_add"] = new_guns[0]
+    return result
 
 
 @handler("Index/quickGetResourceInMails")
@@ -4784,18 +5195,29 @@ def quick_get_resource_in_mails(uid, req):
     """一键领取全部可领邮件。"""
 
     def apply(_d):
+        mails = mails_content()
         n = 0
-        for m in mails_content():
+        removed = 0
+        for m in list(mails):
             if str(m.get("if_received")) != "1" and str(m.get("if_locked")) != "1":
-                _grant_mail(_d, m)
+                if not _grant_mail(_d, m):
+                    continue
                 n += 1
-        return n
+                # 同 get_mail_resource：已领取的 type=2 成就邮件不再保留，
+                # 否则首页全量邮件列表会把它重新注入并反复弹成就。
+                if str(m.get("type")) == "2":
+                    mails.remove(m)
+                    removed += 1
+        return n, removed
 
-    n = state.mutate(apply, "Index/quickGetResourceInMails")
-    _save_mails()
+    n, removed, package = _claim_mails(apply, "Index/quickGetResourceInMails")
     state.log_note("quickGetResourceInMails -> %s mails" % n)
-    d = state.load()
-    return _mail_result(d)
+    if removed:
+        state.log_note("Index/quickGetResourceInMails 移除已领取成就邮件 %s 封" % removed)
+    result = _mail_result(state.load())
+    if package["career_mail_ids"]:
+        result.update(package)
+    return result
 
 
 @handler("Index/deleteMails")
@@ -5222,6 +5644,14 @@ def mission_start(uid, req):
     first = deployed[0] if deployed else (vehicle_spots[0] if vehicle_spots else {})
     spot_id = int(first.get("spot_id") or 0)
     mid = int(req.get("mission_id") or 0)
+    if _event_closed(mid):
+        return {"__raw_text__": "error:202|活动尚未开启。"}
+    mission = _mission_row(mid) or {}
+    if _mi_int(mission, "campaign") < 0 and mid in _event_graph()[0]:
+        owned = next((r for r in state.load().get("mission_with_user_info") or []
+                      if isinstance(r, dict) and _mi_int(r, "mission_id") == mid), None)
+        if _closed(owned) or (mission.get("open_mission_items") and not _available(owned)):
+            return {"__raw_text__": "error:202|该关卡尚未开放。"}
     # ---- 灰域探查（Daily）分支：daily_param 存在才进入 ----
     # 客户端 RequestStartMission 在 isDailyExploreMission 时追加
     # {"spot_id": 灰域点, "ticket_type": 1|2}（DAILY_CONTRACT §3.1）。
@@ -5335,6 +5765,9 @@ def mission_start(uid, req):
     _BATTLE["mission_id"] = 0
     _BATTLE["spot_act_info"] = []
     _BATTLE["enemy_turn_moves"] = {}
+    _BATTLE["guard_home"] = {}
+    _BATTLE["enemy_turn_cache"] = None
+    _BATTLE["battle_started_ns"] = time.time_ns()
     stype = _mission_special_type(mid)
     day = stype == 0
     if stype == 9:
@@ -5409,6 +5842,11 @@ def mission_start(uid, req):
     _BATTLE["spot_id"] = spot_id
     _BATTLE["team_spots"] = team_spots
     _BATTLE["spot_act_info"] = rows
+    _BATTLE["guard_home"] = {
+        str(r["enemy_instance_id"]): int(r["spot_id"]) for r in rows
+        if r.get("enemy_ai") in (102, 202) and r.get("enemy_team_id")
+        and r.get("enemy_instance_id")
+    }
     _BATTLE["ally_instances"] = ally_instances
     # 续战移动轨迹（target_moved_step 的数据源），每场新战斗复位。
     _BATTLE["move_log"] = []
@@ -5426,6 +5864,7 @@ def mission_start(uid, req):
         # 1404 返回 None（未知），不能按「人质 0 个」判负（12-3 胜利判负）。
         "hostage_reported": False,
         "enemy_kills": 0, "killed_enemy_teams": [], "captured_spots": [],
+        "ach_killed_enemy_iids": [],
         # 未下发的占领变化：新一局必须从空开始（见 _settle_spot_capture）。
         "pending_spot_change": [],
         # 规格 A2：敌方回合移动 from/to 映射（仅本回合敌回合响应判读用）。
@@ -5617,17 +6056,15 @@ def mission_start_turn(uid, req):
     # 2026-12-14 规格 C 节：梯队占领的**唯一**结算点是 Mission/endTurn
     # （_settle_spot_capture）。startTurn 不再重复结算占领，只 flush
     # endTurn 攒下的 pending（见下方 `pend` 块）并做合围。
-    # 为什么不在这里兜底：客户端白天图唯一的归属变化消费入口
-    # （ReadChangeSpot/AnalysisDaySpot）挂在 startTurn，若 startTurn 再
-    # capture，视觉上「梯队占领 + 包围占领」仍会一起变，无法满足
-    # 「结束回合后点位立刻变蓝、下回合只出包围占领」的验收。
+    # 白天 endTurn 的 change_belong1 走梯队占领队列，startTurn 的
+    # change_belong 走合围队列。这里再结算会混淆两次演出的时机。
     # 迟到 teamMove（endTurn 之后才补报的移动）由 mission_team_move 的
     # late-move 兜底落到 belong/pending；本函数只消费，不再改写归属。
     mid = int(_BATTLE.get("mission_id") or 0)
     # 回合开始合围结算（GFL 规则「合围=回合开始全邻易手（敌优先）」）；
     # 我方合围可夺取敌方据点（2→1 包围占领）。易手结果随 change_belong
-    # 下发（RequestStartTurnHandle 0x20c6c34 → AnalysisDaySpot → UpdateColor
-    # 重画 + 「包围占领胜利」演出），并写 captured_spots 供判胜。
+    # 下发（RequestStartTurnHandle 0x20c6c34 → AnalysisDaySpot），
+    # 我方占领另写 captured_spots 供判胜。
     _enemy_hit, _friendly_hit = _settle_surround(mid, "Mission/startTurn")
     # 对账 battleFinish 的 pending_surround 快照（只读）：快照是 battleFinish
     # 时点的投影，玩家之后可能移动；仅当与本次真正结算不同才打诊断，可信
@@ -5652,9 +6089,8 @@ def mission_start_turn(uid, req):
     # 再并入本回合合围的 friendly_hit。`ReadChangeSpot` 是 startTurn 的增量
     # 消费入口，见 _settle_spot_capture 的 queue_pending 注释。下发后清空。
     pend = list(_BATTLE.get("pending_spot_change") or [])
-    # 合围易手点并入 pending：ReadChangeSpot 数据层与 night_spots 同源。
-    # （enemy_hit 不进 pend：敌方易手只走 change_belong 值 2，进
-    # new_spot_change 会被当成我方变化下发。）
+    # 保留已有我方记录。ReadChangeSpot 读起止回合、使用次数等，
+    # 不负责按 change_belong 的阵营分派合围演出。
     pend.extend(_friendly_hit)
     _BATTLE["pending_spot_change"] = []
     _persist_battle()
@@ -5669,15 +6105,15 @@ def mission_start_turn(uid, req):
         _cb[str(_sid)] = 2
     if _cb:
         resp["change_belong"] = _cb
-    # 夜战图（special_type==1）的**唯一**重画通道是 night_spots
-    # → AnalysisNightSpots（0x20c85c0：set_belong + UpdateColor + 合围演出）；
-    # change_belong / new_spot_change 在夜战路径**没有消费者**（白天才读）。
-    # 因此夜战必须下发**全量** night_spots（运行时归属真值，见
-    # battle.py::_night_spots_state）：只发增量会让「未变化的已占领点」在
-    # 客户端后续重画时回弹，也会漏掉合围的敌方易手（belong=2）。
-    # 全量下发幂等（set_belong 覆盖 + UpdateColor 重画），无演出副作用。
-    if _mission_special_type(mid) == 1:
+    # ReadChangeSpot 在昼夜分支前处理特殊点位。夜战的归属重画由
+    # AnalysisNightSpots（0x20c85c0）读取全量 night_spots，保留所有已占点。
+    special_type = _mission_special_type(mid)
+    if special_type == 1:
         resp["night_spots"] = _night_spots_state(mid)
+    elif special_type == 0 and _enemy_hit:
+        # 3.0600_506 白天 AnalysisDaySpot(..., 1, true) 会写入敌方归属，
+        # 但演出分支只给我方入队。3060 回调仅重绘本次敌方合围点。
+        resp["gf_enemy_surround"] = _enemy_hit
     # 合围夺 HQ 判胜：被合围占下 win_spot（如 1-1 的 HQ 91）时在回合开始
     # 当场判胜，结果随本响应的 mission_win_result 下发。
     _win3, _win_reason = _mission_win_check3(mid)
@@ -5722,7 +6158,16 @@ def mission_team_move(uid, req):
     # 模拟作战（5016.if_emergency==2）：AP 耗尽也照常执行移动/占领/随机事件，
     # 只把账本 AP 钳到 0；普通关卡保持闸门，并把当前 ap 回给客户端刷新显示。
     sim_mode = _mi_int(_mission_row(mid) or {}, "if_emergency") == 2
-    if ap < BATTLE_MOVE_COST and not sim_mode:
+    rows = _battle_spot_act()
+    swap = int(req.get("move_type") or 1)==2 and person_key=="team_id" and frm!=to
+    if swap:
+        src = next((r for r in rows if int(r.get("spot_id") or 0)==frm), None)
+        dst = next((r for r in rows if int(r.get("spot_id") or 0)==to), None)
+        other = int((dst or {}).get("team_id") or 0)
+        if not pid or not other or not src or int(src.get("team_id") or 0)!=pid or other==pid:
+            return {"result": False, "error":"换位目标已变化", "ap":ap}
+    move_cost = 0 if swap else BATTLE_MOVE_COST
+    if ap < move_cost and not sim_mode:
         return {"result": False, "error": "行动点数不足", "ap": ap}
     # 路径校验（计划模式点白格/不可达点）：STC 5002 的 route 是邻接点位。
     # 只有本图有点位表且 from 在表内时才校验；不可达不扣 AP、不改账本。
@@ -5744,8 +6189,14 @@ def mission_team_move(uid, req):
     if to:
         # 行合并（计划 3.3）：移除出发点队伍行，队伍字段并入目标点原有行，
         # 避免同一点位两行 SpotAction（目标若是空行/敌行会重复）。
-        moved = _move_person_spot(_BATTLE.get("spot_act_info") or [],
-                                  person_key, pid, frm, to)
+        if swap:
+            src["team_id"], dst["team_id"] = other, pid
+            _BATTLE.setdefault("team_spots", {})[str(other)] = frm
+            moved = True
+        else:
+            moved = _move_person_spot(rows, person_key, pid, frm, to)
+        if not moved and person_key=="team_id":
+            return {"result":False, "error":"梯队位置已变化", "ap":ap}
         if moved and pid and person_key == "team_id":
             _BATTLE.setdefault("team_spots", {})[str(pid)] = to
             log = _BATTLE.setdefault("move_log", [])
@@ -5756,7 +6207,9 @@ def mission_team_move(uid, req):
         # 多梯队时 spot_id 只保留第一队的兼容值；单队仍随移动更新。
         ts = _BATTLE.get("team_spots") or {}
         first_tid = next(iter(ts), "")
-        if person_key != "team_id" or not ts or str(pid) == first_tid:
+        if swap and str(other) == first_tid:
+            _BATTLE["spot_id"] = frm
+        elif person_key != "team_id" or not ts or str(pid) == first_tid:
             _BATTLE["spot_id"] = to
         # 占领延后到 Mission/endTurn 结算（用户口径 2026-11-22：驻守≠占领，回合结束才归属易手）。
         # 守点图（初始就站在 win_spot）：记录「队伍已经离开」，回来时再判胜。
@@ -5769,7 +6222,7 @@ def mission_team_move(uid, req):
     # 随机地格：结果由服务端下发（客户端不掷骰），资源增减在这里落 L1。
     # 必须在 _persist_battle() 之前取——资源事件的幂等键要随战斗态一起落盘，
     # 否则服务端重启后同一 teamMove 重放会再扣一次。
-    ev_key, ev = _random_event_for_move(mid, frm, to, pid)
+    ev_key, ev = (None, None) if swap else _random_event_for_move(mid, frm, to, pid)
     # 规格 C：梯队占领唯一结算点是 endTurn。正常回合内的移动不在这里结算
     # （驻守≠占领）；但客户端可能在 endTurn 之后才补报移动（历史兜底场景）。
     # 判定：turn 未推进（turn_ended == turn）说明本轮 endTurn 已结算，
@@ -5781,7 +6234,7 @@ def mission_team_move(uid, req):
         if _late_spots:
             print("[battle] teamMove late capture mid=%s spots=%s"
                   % (mid, _late_spots), flush=True)
-    _BATTLE["ap"] = max(0, ap - BATTLE_MOVE_COST)
+    _BATTLE["ap"] = max(0, ap - move_cost)
     # 积分关：占领/移动可能改变计分（RequestMoveTeamHandle 也是
     # CheckEndlessScore 的消费端），带上最新 type5_score。
     t5 = _refresh_type5_score(mid)
@@ -5865,6 +6318,10 @@ def _battle_finish_should_settle_win(mid, win3):
     return _mi_int_first(_mission_row(mid) or {}, "win_spot_id") == 0
 
 
+class _BattleFinishReply(dict):
+    """成就增量随本次响应跨过清局，实例属性不会成为 JSON 字段。"""
+
+
 @handler("Mission/battleFinish")
 def mission_battle_finish(uid, req):
     """战斗结算。实抓请求体（2026-10-05，14-1 夜战 teamMove 撞敌 ~15s 后，672B）：
@@ -5914,6 +6371,7 @@ def mission_battle_finish(uid, req):
     # 2026-11-22 v3 起击破处不再 _settle_spot_capture（占领统一延后到
     # Mission/endTurn 结算，用户口径：驻守≠占领）；night_changed 因此恒空，
     # 夜战击破点的 night_spots 改由 endTurn 的 changed 分支下发。
+    ach_enemy_die = 0
     if enemy_died:
         # 敌队移除：把该点位的敌方字段清零（保留行=空点位，与 _enemy_spot_rows 同构）。
         killed = False
@@ -5924,6 +6382,16 @@ def mission_battle_finish(uid, req):
                 eteam = int(row.get("enemy_team_id") or 0)
                 if eteam:
                     killed = True
+                    # 实例会移动，同模板可多次出场。用整数列表随 battle_state 保存。
+                    iid = _fi_int(row.get("enemy_instance_id"))
+                    _forget_enemy_instance(iid or spot)
+                    if (mid > 0 and spot > 0 and iid > 0 and eteam > 0
+                            and _fi_int(req.get("if_enemy_die")) == 1):
+                        from achievement_system import _enemy_team_unit_count
+                        seen = _BATTLE.setdefault("ach_killed_enemy_iids", [])
+                        if iid not in seen:
+                            seen.append(iid)
+                            ach_enemy_die += _enemy_team_unit_count(eteam)
                     # 5073 的 1303 条件在 12-3 里引用的就是敌队 id
                     # （9120301 是点位 90128 的 enemy_team_id），记下来供
                     # 胜利/银牌判定。
@@ -6433,6 +6901,9 @@ def mission_battle_finish(uid, req):
               flush=True)
     except Exception as _e:  # noqa: BLE001 —— 取证日志失败不阻断响应
         print("[battle] battleFinish resp log error: %s" % _e, flush=True)
+    if ach_enemy_die:
+        _out = _BattleFinishReply(_out)
+        _out.ach_enemy_die = ach_enemy_die
     return _out
 
 
@@ -6839,6 +7310,7 @@ def mission_abort(uid, req):
                         "lost_team_ids": [], "hostages": [],
                         "hostage_reported": False, "enemy_kills": 0,
                         "killed_enemy_teams": [], "captured_spots": [],
+                        "ach_killed_enemy_iids": [],
                         "win_spot_start_occupied": False,
                         "win_spot_left": False,
                         # 同 _finish_battle：支援限流账本不能跨局残留。
@@ -7246,8 +7718,25 @@ def mission_reinforce_team(uid, req):
     tid = int(req.get("team_id") or req.get("person_id") or 0)
     withdrawn = [int(x) for x in (_BATTLE.get("withdrawn_team_ids") or [])
                  if str(x).lstrip("-").isdigit()]
-    if tid and tid in withdrawn:
+    sid = int(req.get("spot_id") or 0)
+    rows = _battle_spot_act()
+    if not tid or tid in withdrawn or not sid or not _BATTLE.get("mission_id"):
         return {}
+    from handlers_impl.battle import _merge_spot_rows, _BATTLE_PERSON_FIELDS
+    _merge_spot_rows(rows)
+    dest = next((r for r in rows if int(r.get("spot_id") or 0)==sid), None)
+    if dest is None or int(dest.get("enemy_team_id") or 0):
+        return {}
+    if any(int(r.get("team_id") or 0)==tid and r is not dest for r in rows):
+        return {}
+    if int(dest.get("team_id") or 0)!=tid:
+        if any(int(dest.get(k) or 0) for k in _BATTLE_PERSON_FIELDS):
+            return {}
+        if not any(int(g.get("team_id") or 0)==tid for g in l1().get("gun_with_user_info", [])):
+            return {}
+        dest["team_id"] = tid
+        _BATTLE.setdefault("team_spots", {})[str(tid)] = sid
+        _persist_battle()
     return {"spot_act_info": _battle_spot_act(), 
             "ap": _BATTLE.get("ap") or 0,
             "type5_score": _BATTLE.get("type5_score") or 0}
@@ -7647,6 +8136,27 @@ def mission_end_turn(uid, req):
     return resp
 
 
+def _forget_enemy_instance(iid):
+    """仅在实际击杀时移除守点和同轮快照中的死敌，保留其他实例的行动结果。"""
+    from .battle import _clear_enemy_fields
+
+    with state._lock:
+        homes = _BATTLE.get("guard_home")
+        if isinstance(homes, dict):
+            homes.pop(str(iid), None)
+        cached = _BATTLE.get("enemy_turn_cache")
+        if not cached or cached["phase"][-1] != _battle_turn():
+            return
+        resp = cached["response"]
+        resp["enemy_instance_info"].pop(str(iid), None)
+        for key in ("enemy_move", "night_enemy", "summon_enemy1"):
+            resp[key] = [r for r in resp[key] if r["enemy_instance_id"] != iid]
+        for r in resp["spot_act_info"]:
+            if (r.get("enemy_team_id")
+                    and _fi_int(r.get("enemy_instance_id") or r.get("spot_id")) == iid):
+                _clear_enemy_fields(r)
+
+
 @handler("Mission/startEnemyTurn")
 def mission_start_enemy_turn(uid, req):
     """敌方回合开始（实抓）。响应键来自 RequestStartEnemyTurnHandle(0x20ced5c)：
@@ -7660,7 +8170,30 @@ def mission_start_enemy_turn(uid, req):
     （只做「移动敌人」更新，不建队），所以敌人在**第一个敌回合开始时**才落图
     （2026-10-04 实机日志实证：startMission 后只有「当前设置下，不应该移动敌人」）。
     """
-    mid = _BATTLE.get("mission_id") or 0
+    from copy import deepcopy
+    from . import battle
+
+    # 并发重发也只能推进一次。state 的可重入锁允许 _persist_battle 再进 mutate。
+    with state._lock:
+        mid = int(_BATTLE.get("mission_id") or 0)
+        if not mid:
+            return _enemy_turn_response(mid)
+        phase = [mid, _BATTLE.get("battle_started_ns") or _battle_seed(), _battle_turn()]
+        cached = _BATTLE.get("enemy_turn_cache")
+        if cached and cached["phase"] == phase:
+            return deepcopy(cached["response"])
+
+        resp = _enemy_turn_response(mid)
+        # spot_act_info 引用运行时行。快照与账本、返回值分离，位置和回放一起落盘。
+        _BATTLE["enemy_turn_cache"] = {"phase": phase, "response": deepcopy(resp)}
+        if resp["enemy_move"]:
+            battle._persist_battle()
+        else:
+            battle._save_battle_state()
+        return deepcopy(resp)
+
+
+def _enemy_turn_response(mid):
     # ---- 回合开始的「合围」归属结算 ----
     # 规则正本 = battle.py::_settle_surround（敌优先、我方合围可夺取敌方
     # 据点 2→1、敌方合围不碰 belong==1；邻接表来源与行同步细节见其
@@ -7693,8 +8226,7 @@ def mission_start_enemy_turn(uid, req):
     # 会 Contains/读取 change_belong2）；不挂 mission_win_result。
     # 规格 A2.2：敌方移动在本端点结算（不改 belong）。必须先生成移动结果，
     # 后面的 enemy_instance_info / night_enemy / spot_act_info 才是移动后的位置。
-    mid = int(mid or 0)
-    enemy_moves = _enemy_move_turn(mid, "Mission/startEnemyTurn")
+    enemy_moves = _enemy_move_turn(mid, "Mission/startEnemyTurn", persist=False)
     resp = {
         "change_belong1": [],
         "change_belong2": [],
@@ -7944,6 +8476,3 @@ def friend_team_guns(uid, req):
 if (os.path.basename(sys.argv[0] or "").lower() == "gfserver.py"
         and os.environ.get("GF_STARTUP_SUPPLY", "1") != "0"):
     _startup_supply_all_teams()
-
-
-

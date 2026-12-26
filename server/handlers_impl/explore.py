@@ -255,6 +255,9 @@ def settle_daily_mail(d):
 
 def settle_daily_mail_now():
     """登录/取邮件路径的每日答谢结算（没到期不写盘；写盘时 mail.json 一并落）。"""
+    # 登录、主页和拉邮件共用入口。补给按北京零点算，独立于答谢信的 04:00 门禁。
+    from .battle_settle import _settle_seven_login_now
+    _settle_seven_login_now()
     if _daily_mail_boundary_ok(l1(), state.now()):
         return 0
     if not os.path.exists(MAIL_FILE):

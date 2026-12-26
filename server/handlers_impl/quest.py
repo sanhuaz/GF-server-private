@@ -1,5 +1,8 @@
 """handlers.py 任务账本域原文搬运（源：server/handlers.py「生涯任务进度」26501-26976、「任务进度账本」26977-27192、「日常/周常领奖账本」27193-27356、「每日任务抽签」27357-27917、「图鉴/任务/活动」14361-14781、「M17 基础体验」27918-28313；_career_int/_quest_period_ends/QUEST_PROGRESS_KEY/_quest_tick 四处定义已上提 .common 未搬，此处 import 使用）。"""
 import calendar
+from collections import Counter
+from copy import deepcopy
+from itertools import product
 import json
 import os
 import random
@@ -9,467 +12,482 @@ import time
 
 import state
 
+from .common import _career_mail_open, _client_mails, _save_mails, mails_content
 from .common import l1, stc, handler, _career_int, _bj_day_start, _fi_int, _prize_package, _merge_package, _stc_zip_rows, BASE, QUEST_PROGRESS_KEY, _quest_period_ends, _quest_ensure_period, _package, _grant_package, _int_csv, _mi_int, _game_config_str, _gun_row_by_id
 
 
 # ================================================================ 生涯任务进度
-# 静态表（都在 data/cdn/stc_package.zip，只读解析，不落盘）：
-#   5167 Cmd.StcCareer_quest        任务行：id/type/count/grade_id/prize_id…
-#   5169 Cmd.StcCareer_quest_grade  档位行：id/group/grade（group 2..12）
-#   5016 Cmd.StcMission             任务行（95 列，按位取 id/campaign/sub/
-#                                   if_emergency/type/duplicate_type）
-# 客户端契约（RequestGetQuests::SuccessJsonHandleData VA 0x2e8fd94，运行时明文）：
-#   career = dict；value **必须是字符串**（2026-10-09 crashlog 7314：value 给
-#   对象 → InvalidCastException "doesn't hold a string"）。值不含 '-' 时客户端
-#   走 get_Int 分支，所以这里发纯十进制计数串。
-#   career_quest_grade 两处形状不同：
-#     Index/Quest / Index/listTodo = 数组 [{grade_id:int,
-#       accomplish_quest_ids:"逗号串"}]（Quest 0x2e90ec8 get_Count + get_Item(int)）；
-#     Index/home = 对象 {"<gradeId>": "<数字串>"}（home 0x2e9d43c get_Keys →
-#       0x2e9d554 Int32::Parse 当作 **档位 id** 反查）。
+# 5167 的 count 是目标量，condition 是筛选条件。客户端按 type 读字符串。
 CAREER_CLAIM_LEDGER_FILE = os.path.join(BASE, "data", "career_claim_ledger.json")
+_CAREER_KEY = "_career_quests"
+
+# 只收既有结算点确认的增量。周期任务值、库存规模、请求中的数量都不能作历史事件数。
+_CAREER_EVENTS = {
+    "develop_gun", "special_develop_gun", "develop_equip", "retire_gun",
+    "eat_equip", "eat_fairy", "adjust_fairy", "operation", "map_capture",
+    "sangvis_daily_retrieval", "get_vehicle_component", "adopt_pet",
+    "squad_eat_chip_num", "combine_gun", "change_gender",
+}
+_CAREER_ALIASES = {"eat": "eat_gun", "procurement": "gasha_count",
+                   "auto_battle": "auto_mission", "consume_aid": "sangvis_aided_retrieval"}
+# 其他同名事件仅从成就实值桥接，不用同类物品数量推算次数。
+_CAREER_HISTORY = _CAREER_EVENTS | set(_CAREER_ALIASES.values()) | {
+    "special_develop_fairy", "adjust_equip", "coffeeshop_comic", "explore_has_time", "from_friend_build_coin",
+    "get_vehicle_component_rank5", "open_gift", "sangvis_disassemble", "sangvis_resolution",
+    "sangvis_skillpractic", "sangvis_transport", "squad_base_data_analyse",
+    "squad_get_chip", "squad_get_type1_unit", "squad_level_max", "squad_rank_max",
+    "squad_senior_data_analyse", "squad_up_advanced_times", "squad_up_rank",
+    "squad_up_skill_times", "uniform_get_color", "upgrade", "upgrade_fairy",
+    "vehicle_defeat_challenge_1", "vehicle_kill", "vehicle_progress",
+}
+
+
+def _career_events(d):
+    history = d.get("achievement_progress") or {}
+    owner = str((d.get("user_info") or {}).get("id") or "")
+    if not isinstance(history, dict) or (owner and str(history.get("user_id") or owner) != owner):
+        history = {}
+    saved = d.get(_CAREER_KEY, {}).get("events", {})
+    return {k: max(0, _career_int(saved.get(k)), _career_int(history.get(k)))
+            for k in _CAREER_HISTORY}
+
+
+def _career_tick(d, keys, n):
+    hits = {_CAREER_ALIASES.get(k, k) for k in keys
+            if k in _CAREER_EVENTS or k in _CAREER_ALIASES}
+    if hits and n > 0:
+        current = _career_events(d)
+        events = d.setdefault(_CAREER_KEY, {}).setdefault("events", {})
+        for k in hits:
+            events[k] = current[k] + n
 
 
 def _rows_of(d, key):
-    """l1 里的集合块 → [dict]（list 或 id→dict 的表都吃）。"""
-    value = d.get(key)
-    if isinstance(value, dict):
-        return [r for r in value.values() if isinstance(r, dict)]
-    if isinstance(value, list):
-        return [r for r in value if isinstance(r, dict)]
-    return []
+    rows = d.get(key) or []
+    if isinstance(rows, dict):
+        rows = rows.values()
+    elif not isinstance(rows, list):
+        return []
+    return [r for r in rows if isinstance(r, dict)]
 
 
 def _career_quest_rows():
-    """5167 生涯任务行（dict 列表；表缺失回 []）。"""
     return [r for r in _stc_zip_rows(5167) if isinstance(r, dict)]
 
 
 def _career_grade_rows():
-    """5169 生涯档位行（dict 列表；表缺失回 []）。"""
     return [r for r in _stc_zip_rows(5169) if isinstance(r, dict)]
 
 
-def _career_progress_index(d):
-    """一次扫描玩家数据 → 435 条任务共用的计数快照（只读）。"""
-    cleared = set()
+def _career_teams(d, guns):
+    """同一梯队，按实例与 location 验证。阵型 position 和扩编 number 不参与。"""
+    limits = d.get("max_limit") if isinstance(d.get("max_limit"), dict) else {}
+    cap = _mi_int(limits, "maxteam") or _mi_int(d.get("user_info"), "maxteam") or 14
+    occupied = {_mi_int(t, "team_id") for t in _rows_of(d, "sangvis_team_with_user_info")
+                if any(_mi_int(x, "sangvis_with_user_id") > 0 for x in _rows_of(t, "info"))}
+    teams = {}
+    instances = Counter(_career_int(g.get("id")) for g in guns)
+    for g in guns:
+        tid = _career_int(g.get("team_id"))
+        if 1 <= tid <= min(cap, 14) and tid not in occupied:
+            teams.setdefault(tid, []).append(g)
+    types = {r[0]: r[9] for r in _stc_zip_rows(5005) if len(r) > 9}
+    full = {tid: group for tid, group in teams.items()
+            if len(group) == 5 and {str(g.get("location")) for g in group} == {"1", "2", "3", "4", "5"}
+            and all(_career_int(g.get("id")) > 0 and instances[_career_int(g.get("id"))] == 1
+                    and _career_int(g.get("gun_id")) in types for g in group)}
+    out = {"gun5_into_team": int(bool(full)), "gun5_into_team2": int(2 in full)}
+    if full:
+        # 5109 自动编队的第 5 列是 格:枪种[:可选枪种]。只比较枪种组成。
+        teams = {tuple(sorted(types.get(_mi_int(g, "gun_id"), 0) for g in group))
+                 for group in full.values()}
+        for row in _stc_zip_rows(5109):
+            if 1 <= row[0] <= 5:
+                choices = [list(map(int, s.split(":")[1:])) for s in row[4].split(",")]
+                out["team_from_%d" % row[0]] = int(any(
+                    tuple(sorted(group)) in teams for group in product(*choices)))
+    return out
+
+
+def _career_missions(d, values):
+    wins, gold = {}, set()
     for row in _rows_of(d, "mission_with_user_info"):
-        mid = _career_int(row.get("mission_id"))
-        if mid <= 0:
+        mid = _mi_int(row, "mission_id")
+        n = max(_mi_int(row, "win_counter"), int(_mi_int(row, "medal1") == 1))
+        if mid > 0 and n > 0:
+            wins[mid] = max(wins.get(mid, 0), n)
+            if _mi_int(row, "bestrank") >= 5:
+                gold.add(mid)
+    # 5016 的 [if_emergency, campaign, sub] 只认正篇；2 是副本，3 才是夜战。
+    modes = {0: "normal", 1: "emergency", 3: "night"}
+    chapters = {}
+    for r in _stc_zip_rows(5016):
+        if len(r) < 7:
             continue
-        # 通关口径：win_counter>0 或 medal1=="1"（金章=首通）。
-        if _career_int(row.get("win_counter")) > 0 \
-                or str(row.get("medal1") or "") == "1":
-            cleared.add(mid)
-
-    missions = {}
-    by_emerg = {}
-    for raw in _stc_zip_rows(5016):
-        # 5016 没登记列名（95 列），按位取：
-        #   0 id / 1 duplicate_type / 4 campaign / 5 sub / 6 if_emergency /
-        #   13 type / 30 map_res_name。
-        if not isinstance(raw, (list, tuple)) or len(raw) < 32:
+        mid, dup, camp, sub, mode = r[0], r[1], r[4], r[5], r[6]
+        if dup in (1, 2, 3, 5) and mode == 2 and mid in wins:
+            values["mission_duplicate_type%d" % dup] += wins[mid]
+        if dup or camp < 0 or sub < 1 or mode not in modes:
             continue
-        mid = _career_int(raw[0])
-        if mid <= 0:
+        if mode == 0:
+            chapters.setdefault(camp, set()).add(mid)
+        if mid in wins:
+            values["mission_emergency_%d_%d_%d" % (mode, camp, sub)] = 1
+            values["complete_%s_mission" % modes[mode]] += 1
+    values["complete_campaign"] = sum(mids <= wins.keys() for mids in chapters.values())
+    return wins, gold
+
+
+_CAREER_LEVELS = {
+    "c_gun_level": ("gun", "gun_level"), "c_gun_skill_level": ("gun", "skill1"),
+    "c_gun_skill2_level": ("gun", "skill2"), "c_equip_enhancement": ("equip", "equip_level"),
+    "c_fairy_level": ("fairy", "fairy_lv"), "c_fairy_rank": ("fairy", "quality_lv"),
+    "c_fairy_skill_level": ("fairy", "skill_lv"),
+    "c_sangvis_level": ("sangvis", "sangvis_level"),
+    "c_sangvis_advance": ("sangvis", "sangvis_advance"),
+    "c_squad_rank": ("squad", "rank"), "c_squad_level": ("squad", "squad_level"),
+    "c_squad_chip_level": ("chip", "chip_level"),
+}
+
+
+def _career_progress_index(d):
+    """每次同步只扫一次 L1，各条件共用同一张快照。"""
+    values = Counter(_career_events(d))
+    wins, gold = _career_missions(d, values)
+    pools = {name: _rows_of(d, name + "_with_user_info")
+             for name in ("gun", "equip", "fairy", "sangvis", "squad", "chip", "sangvis_chip",
+                          "vehicle", "vehicle_component", "skin")}
+    guns = pools["gun"]
+    values.update(_career_teams(d, guns))
+    for n in (1, 2, 3):
+        values["up_mod%d" % n] = sum(_mi_int(g, "if_modification") >= n for g in guns)
+    # 5167 #169 是首次升级二技能。已有二技能 2..10 级也能证明至少升过一次。
+    values["upgrade2"] = int(any(2 <= _mi_int(g, "skill2") <= 10 for g in guns))
+    values["favor100_gun"] = sum(_mi_int(g, "favor") >= 1000000 for g in guns)
+    values["soul_bond_gun"] = sum(_mi_int(g, "soul_bond") > 0 for g in guns)
+    for name in ("fairy", "equip", "sangvis_chip", "skin"):
+        field = "chip_id" if name == "sangvis_chip" else name + "_id"
+        values["different_" + name] = len({_mi_int(r, field) for r in pools[name]
+                                            if _mi_int(r, field) > 0})
+    equip_defs = {r[0]: r for r in _stc_zip_rows(5038) if len(r) > 5}
+    wearers = {_mi_int(g, "id"): g for g in guns if _mi_int(g, "id") > 0}
+    for eq in pools["equip"]:
+        info = equip_defs.get(_mi_int(eq, "equip_id"))
+        if not info:
             continue
-        missions[mid] = raw
-        campaign, sub, emerg = (_career_int(raw[4]), _career_int(raw[5]),
-                                _career_int(raw[6]))
-        if campaign >= 0 and sub >= 0 and emerg >= 0:
-            # 生涯 type 串 mission_emergency_A_B_C = (if_emergency, campaign,
-            # sub)。实测：0_1_3→id7（普通 1-3）、1_2_1→id21（紧急 2-1）、
-            # 3_1_1→id90001（if_emergency=3 的 1-1）。
-            by_emerg.setdefault((emerg, campaign, sub), []).append(mid)
+        values["rank5_equip"] += int(info[3] == 5)
+        g = wearers.get(_mi_int(eq, "gun_with_user_id"))
+        if g and _mi_int(eq, "id") > 0 and any(
+                _mi_int(g, "equip%d" % i) == _mi_int(eq, "id") for i in range(1, 5)):
+            values["gun_equip_type_%d" % info[5]] = 1
 
-    def cleared_where(pred):
-        return sum(1 for mid in cleared
-                   if mid in missions and pred(missions[mid]))
+    facilities, comfort = Counter(), Counter()
+    for r in _rows_of(d, "outhouse_establish_info"):
+        kind = _mi_int(r, "establish_type")
+        facilities[kind] = max(facilities[kind], _mi_int(r, "establish_lv"))
+    for r in _rows_of(d, "dorm_score_info"):
+        room = _mi_int(r, "dorm_id")
+        if room > 0:
+            comfort[room] = max(comfort[room], _mi_int(r, "score"))
+    values["dorm_comfort"] = sum(comfort.values())
+    # 5221 node_type=3 的 slot_id 才是实际解锁槽，不能用任意节点数代替。
+    slots = {(r[1], r[0]): r[7] for r in _stc_zip_rows(5221) if len(r) > 7 and r[6] == 3}
+    for v in pools["vehicle"]:
+        vid = _mi_int(v, "vehicle_id")
+        if vid != 1:
+            continue
+        values["different_vehicle_1"] = 1
+        opened = {slots[vid, node] for node in _int_csv(v.get("unlocked_nodes"))
+                  if (vid, node) in slots}
+        values["vehicle_unlock_slot1"] = max(values["vehicle_unlock_slot1"], len(opened))
+    kinds = {r[0]: r[5] for r in _stc_zip_rows(5218) if len(r) > 5}
+    for r in pools["vehicle_component"]:
+        k = kinds.get(_mi_int(r, "component_id"))
+        if k in range(5):
+            lv = _mi_int(r, "level")
+            for key in ("vehicle_component_level", "vehicle_component_level_type%d" % k):
+                values[key] = max(values[key], lv)
 
-    guns = _rows_of(d, "gun_with_user_info")
-    sangvis = _rows_of(d, "sangvis_with_user_info")
-    fairies = _rows_of(d, "fairy_with_user_info")
-    squads = _rows_of(d, "squad_with_user_info")
-    vehicles = _rows_of(d, "vehicle_with_user_info")
-    components = _rows_of(d, "vehicle_component_with_user_info")
-    establish = _rows_of(d, "outhouse_establish_info")
-    # 收集类（语义不明族按「集合规模」单调代理，见 _career_count 末尾）
-    skins = _rows_of(d, "skin_with_user_info")
-    uniforms = _rows_of(d, "commander_uniform_info")
-    gifts = _rows_of(d, "gift_with_user_info")
-    furniture = _rows_of(d, "furniture_with_user_info")
-    memoirs = _rows_of(d, "gun_memoir_list")
-    fetter_stories = _rows_of(d, "fetter_story_with_user")
-    fetters = _rows_of(d, "fetter_with_user")
-    dorm_scores = _rows_of(d, "dorm_score_info")
-    gasha_rows = (_rows_of(d, "chess_gasha_acquired")
-                  + _rows_of(d, "sangvis_gasha_with_user"))
-    record = d.get("user_record") or {}
-
-    def at_least(rows, key, target):
-        return sum(1 for r in rows if _career_int(r.get(key)) >= target)
-
-    return {
-        "cleared": cleared,
-        "missions": missions,
-        "by_emerg": by_emerg,
-        "cleared_total": len(cleared),
-        "cleared_normal": cleared_where(lambda r: _career_int(r[6]) == 0),
-        "cleared_emergency": cleared_where(lambda r: _career_int(r[6]) == 1),
-        "cleared_night": cleared_where(lambda r: _career_int(r[6]) == 2),
-        "cleared_type3": cleared_where(lambda r: str(r[13] or "") == "3"),
-        "cleared_dup": {
-            n: cleared_where(lambda r, k=n: _career_int(r[1]) == k)
-            for n in (1, 2, 3, 5)},
-        "campaign": _career_int(record.get("mission_campaign")),
-        "gun_all": len(guns),
-        "gun_lv100": at_least(guns, "gun_level", 100),
-        "gun_exp": at_least(guns, "gun_exp", 1),
-        "gun_skill1": at_least(guns, "skill1", 10),
-        "gun_skill2": at_least(guns, "skill2", 10),
-        "gun_mod": {n: at_least(guns, "if_modification", n)
-                    for n in (1, 2, 3)},
-        "sangvis_all": len(sangvis),
-        "sangvis_lv100": at_least(sangvis, "sangvis_level", 100),
-        "sangvis_advance": at_least(sangvis, "sangvis_advance", 1),
-        "sangvis_exp": at_least(sangvis, "sangvis_exp", 1),
-        "sangvis_resolution": at_least(sangvis, "sangvis_resolution", 1),
-        "fairy_all": len(fairies),
-        "fairy_lv100": at_least(fairies, "fairy_lv", 100),
-        "fairy_rank": at_least(fairies, "quality_lv", 4),
-        "fairy_skill": at_least(fairies, "skill_lv", 10),
-        "squad_all": len(squads),
-        "squad_lv100": at_least(squads, "squad_level", 100),
-        "squad_rank": at_least(squads, "rank", 5),
-        "squad_allskill": sum(
-            1 for r in squads
-            if all(_career_int(r.get("skill%d" % i)) >= 10
-                   for i in (1, 2, 3))),
-        "vehicle_all": len(vehicles),
-        "component_all": len(components),
-        "establish_all": len(establish),
-        "establish_up": sum(1 for r in establish
-                            if _career_int(r.get("establish_lv")) > 0),
-        "skin_all": len(skins),
-        "uniform_all": len(uniforms),
-        "uniform_color": sum(
-            1 for r in uniforms
-            if r.get("color_get")
-            or _career_int(r.get("get_color_num")) > 0),
-        "gift_all": len(gifts),
-        "furniture_all": len(furniture),
-        "memoir_all": len(memoirs),
-        "fetter_story": len(fetter_stories),
-        "fetter_all": len(fetters),
-        "dorm_comfort": max([_career_int(r.get("score"))
-                             for r in dorm_scores] + [0]),
-        "gasha_all": len(gasha_rows),
-        "favor100": at_least(guns, "favor", 1000000),
-        "soul_bond": at_least(guns, "soul_bond", 1),
-    }
+    levels = {key: [_mi_int(x, field) for x in pools[pool]]
+              for key, (pool, field) in _CAREER_LEVELS.items()}
+    # 旧档中 skillN 也可能是技能组号，绝不能当等级相加。
+    skills = ([_mi_int(r, "skill%d" % i) for i in (1, 2, 3)] for r in pools["squad"])
+    levels["c_squad_allskills_level"] = [sum(s) for s in skills if all(0 <= n <= 10 for n in s)]
+    try:
+        doc = json.loads((d.get("guide_info") or {}).get("guide") or "{}")
+        course = doc.get("course", [])
+    except (ValueError, AttributeError, TypeError):
+        course = []
+    return values, levels, facilities, wins, gold, course
 
 
-def _career_actual(d, row, ix=None):
-    """单条生涯任务的**原始**当前计数（不按 row['count'] 截断）。
-
-    服务端没有官方的任务统计接口（l1 里没有 quest 统计块），按玩家现有数据
-    做**单调**代理：能精确算的族算精确值，语义不明确的数值族用集合规模，
-    保证满档账号不会全显示 0。覆盖的族：
-      * mission_emergency_A_B_C / complete_*_mission / complete_campaign /
-        auto_mission* / operation* / mission_duplicate_typeN → 5016 +
-        mission_with_user_info（win_counter / medal1）；
-      * c_gun_* / gun_getexp / up_mod1|2|3 → gun_with_user_info；
-      * c_sangvis_* / sangvis_* → sangvis_with_user_info；
-      * c_fairy_* / different_fairy / special_develop_fairy* →
-        fairy_with_user_info；
-      * c_squad_* / squad_* → squad_with_user_info；
-      * vehicle_* → vehicle_with_user_info / vehicle_component_with_user_info；
-      * c_establish_up / write_report → outhouse_establish_info；
-      * friend_* / from_friend_build_coin → 0（无好友计数源，按需求写死 0）；
-      * 其余族 → 0（未覆盖族见 tools/career_audit.py 的 problems 输出）。
-    """
-    if ix is None:
-        ix = _career_progress_index(d)
-    typ = str(row.get("type") or "")
-
-    def cap(value):
-        return max(0, int(value))
-
-    # ---- 任务族 ---------------------------------------------------------
-    if typ.startswith("mission_emergency_"):
-        parts = typ[len("mission_emergency_"):].split("_")
-        if len(parts) == 3 and all(p.isdigit() for p in parts):
-            emerg, campaign, sub = (int(p) for p in parts)
-            ids = ix["by_emerg"].get((emerg, campaign, sub), ())
-            return cap(sum(1 for mid in ids if mid in ix["cleared"]))
-        return 0
-    if typ == "complete_normal_mission":
-        return cap(ix["cleared_normal"])
-    if typ == "complete_emergency_mission":
-        return cap(ix["cleared_emergency"])
-    if typ == "complete_night_mission":
-        return cap(ix["cleared_night"])
-    if typ == "complete_campaign":
-        # user_record.mission_campaign = 已通关到的战役序号（满档号 14）。
-        return cap(ix["campaign"])
-    if typ.startswith("auto_mission"):
-        return cap(ix["cleared_total"])
-    if typ == "operation" or typ.startswith("operation_"):
-        # 5016 type=="3" = 活动/作战任务；没有单独的次数计数器。
-        return cap(ix["cleared_type3"])
-    m = re.match(r"mission_duplicate_type(\d+)$", typ)
-    if m:
-        return cap(ix["cleared_dup"].get(int(m.group(1)), 0))
-
-    # ---- 人形族 ---------------------------------------------------------
-    if typ == "c_gun_level":
-        return cap(ix["gun_lv100"])
-    if typ == "gun_getexp":
-        return cap(ix["gun_exp"])
-    if typ == "c_gun_skill_level":
-        return cap(ix["gun_skill1"])
-    if typ == "c_gun_skill2_level":
-        return cap(ix["gun_skill2"])
-    m = re.match(r"up_mod([123])$", typ)
-    if m:
-        return cap(ix["gun_mod"].get(int(m.group(1)), 0))
-
-    # ---- 融合势力族 -----------------------------------------------------
-    if typ.startswith("c_sangvis_") or typ.startswith("sangvis_"):
-        if typ == "c_sangvis_level":
-            return cap(ix["sangvis_lv100"])
-        if typ in ("c_sangvis_advance", "sangvis_advance"):
-            return cap(ix["sangvis_advance"])
-        if typ == "sangvis_resolution":
-            return cap(ix["sangvis_resolution"])
-        if typ in ("sangvis_getexp", "sangvis_exercise_exp",
-                   "sangvis_skillpractic"):
-            return cap(ix["sangvis_exp"])
-        return cap(ix["sangvis_all"])
-
-    # ---- 妖精族 ---------------------------------------------------------
-    if typ.startswith("c_fairy_") or typ in (
-            "different_fairy", "special_develop_fairy",
-            "special_develop_fairy_notexp"):
-        if typ == "c_fairy_level":
-            return cap(ix["fairy_lv100"])
-        if typ == "c_fairy_rank":
-            return cap(ix["fairy_rank"])
-        if typ == "c_fairy_skill_level":
-            return cap(ix["fairy_skill"])
-        return cap(ix["fairy_all"])
-
-    # ---- 重装部队族 -----------------------------------------------------
-    if typ.startswith("c_squad_") or typ.startswith("squad_"):
-        if typ in ("c_squad_level", "squad_level_max"):
-            return cap(ix["squad_lv100"])
-        if typ in ("c_squad_rank", "squad_rank_max"):
-            return cap(ix["squad_rank"])
-        if typ == "c_squad_allskills_level":
-            return cap(ix["squad_allskill"])
-        return cap(ix["squad_all"])
-
-    # ---- 机动装甲族 -----------------------------------------------------
-    if typ.startswith("vehicle_"):
-        if typ == "vehicle_component_level":
-            return cap(ix["component_all"])
-        if typ.startswith("vehicle_component_level_type"):
-            return cap(ix["component_all"])
-        # vehicle_progress / kill / daily_game…：车辆+部件集合规模代理。
-        return cap(max(ix["vehicle_all"], ix["component_all"]))
-
-    # ---- 设施 / 报告 ----------------------------------------------------
+def _career_actual(row, ix):
+    values, levels, facilities, wins, _, _ = ix
+    typ, cond = row["type"], _career_int(row["condition"])
+    if typ in levels:
+        return sum(x >= cond for x in levels[typ]) if cond > 0 else 0
     if typ == "c_establish_up":
-        return cap(ix["establish_up"])
-    if typ == "write_report":
-        return cap(ix["establish_all"])
-
-    # ---- 收集类（语义不明 → 集合规模单调代理）--------------------------
-    if typ == "different_skin":
-        return cap(ix["skin_all"])
-    if typ == "activation_uniform_skill":
-        return cap(ix["uniform_all"])
-    if typ == "uniform_get_color":
-        return cap(ix["uniform_color"])
-    if typ == "gasha_count":
-        return cap(ix["gasha_all"])
-    if typ == "open_gift":
-        return cap(ix["gift_all"])
-    if typ == "dorm_change":
-        return cap(ix["furniture_all"])
-    if typ == "dorm_comfort":
-        return cap(ix["dorm_comfort"])
-    if typ == "costume_memoris":
-        return cap(ix["memoir_all"])
-    if typ.startswith("fetter_"):
-        if typ == "fetter_read_story":
-            return cap(ix["fetter_story"])
-        return cap(ix["fetter_all"])
-    if typ == "favor100_gun":
-        return cap(ix["favor100"])
-    if typ == "soul_bond_gun":
-        return cap(ix["soul_bond"])
-
-    # ---- 好友族（需求明确写 0）------------------------------------------
-    if typ.startswith("friend_") or typ == "from_friend_build_coin":
-        return 0
-    return 0
+        return facilities[cond]
+    if typ == "c_tutorial_mission":
+        return int(cond in wins)
+    return values[typ]
 
 
-def _career_count(d, row, ix=None):
-    """单条生涯任务的计数（原始进度按 row['count'] 截断）。"""
-    target = max(1, _career_int(row.get("count"), 1))
-    return min(target, _career_actual(d, row, ix))
+def _career_unlocked(d, row, ix, done):
+    values, _, _, wins, gold, course = ix
+    if _mi_int(d.get("user_info"), "lv") < _mi_int(row, "unlock_lv"):
+        return False
+    if row["unlock_label"]:
+        kind, _, num = row["unlock_label"].partition(":")
+        if kind == "mission" and _career_int(num) not in wins:
+            return False
+        if kind == "bestrank1" and len(gold) < _career_int(num):
+            return False
+    if row["unlock_ids"]:
+        typ, _, target = row["unlock_ids"].partition(":")
+        if values[typ] < _career_int(target):
+            return False
+    slot = _mi_int(row, "unlock_course")
+    if slot and not (isinstance(course, list) and slot < len(course) and str(course[slot]) == "1"):
+        return False
+    parent = _mi_int(row, "new_unlock_ids")
+    return parent <= 0 or str(parent) in done
 
 
-def _career_done_ids(d, ix=None):
-    """已达标的生涯任务 id 集合（_career_count 已截断，等于目标即达标）。"""
-    if ix is None:
-        ix = _career_progress_index(d)
-    done = set()
-    for row in _career_quest_rows():
-        qid = _career_int(row.get("id"))
-        if qid <= 0:
-            continue
-        target = max(1, _career_int(row.get("count"), 1))
-        if _career_count(d, row, ix) >= target:
-            done.add(qid)
-    return done
-
-
-def _career_counts(d):
-    """Index/Quest 的 career 块：{键: str(原始计数)}。
-
-    键同时发两套（客户端 0x2e8ff4c 拿到 dict，0x2e90220 按键过滤
-    `listCareerQuest`；反汇编只能确定「键是字符串、值取 .String」，无法确定
-    谓词比的是 type 还是 id —— REPORT 也写明这一点需要抓包/实机验证）：
-      * 5167.type（如 "c_gun_level"，218 个）—— 同 type 的多行共享同一计数，
-        这是官方表结构下最省的做法；
-      * 5167.id（435 个）—— ask 约定的服务端口径，低风险兜底。
-    两套键互不冲突（type 全非数字），匹配不到的键只会被 Where 过滤成空集，
-    不会抛异常（0x581fd70 是 Where(collection, predicate)，结果非 null）。
-    值必须是纯十进制字符串：客户端值不含 '-' 时走 get_Int（0x2e90730），
-    不会进 'a-b,c-d' 的 Dictionary<int,int> 解析。
-    """
-    rows = _career_quest_rows()
-    if not rows:
-        return {}
-    ix = _career_progress_index(d)
-    by_type = {}
-    by_id = {}
-    for row in rows:
-        qid = _career_int(row.get("id"))
-        if qid <= 0:
-            continue
-        actual = _career_actual(d, row, ix)
-        by_id[str(qid)] = str(actual)
-        typ = str(row.get("type") or "")
-        if typ:
-            by_type[typ] = str(actual)
-    out = dict(by_type)
-    out.update(by_id)
-    return out
-
-
-def _career_grade_stats(d, ix=None):
-    """5169 每档的达标情况（Quest 数组 / home 对象 / 领奖共用）。"""
-    if ix is None:
-        ix = _career_progress_index(d)
-    by_grade = {}
-    for row in _career_quest_rows():
-        by_grade.setdefault(_career_int(row.get("grade_id")), []).append(row)
-    done = _career_done_ids(d, ix)
-    stats = []
-    for row in _career_grade_rows():
-        gid = _career_int(row.get("id"))
-        if gid <= 0:
-            continue
-        quests = by_grade.get(gid, [])
-        done_ids = [_career_int(q.get("id")) for q in quests
-                    if _career_int(q.get("id")) in done]
-        stats.append({
-            "grade_id": gid,
-            "group": _career_int(row.get("group")),
-            "grade": _career_int(row.get("grade")),
-            "quest_count": len(quests),
-            "done_ids": done_ids,
-            "complete": bool(quests) and len(done_ids) == len(quests),
-        })
-    stats.sort(key=lambda g: (g["group"], g["grade"], g["grade_id"]))
-    return stats
-
-
-def _career_grades(d):
-    """Index/home 的 career_quest_grade：{"<分组id>": "<当前档位id>"}。
-
-    官方实抓样本（server/samples/samples.json:248183）：
-        "career_quest_grade": {"2":"16","3":"22",...,"12":"67"}
-    key = 5169.group（2..12），value = 5169.id（已完成的最高档；一档都没完成
-    则取组内第一档）。home 的 SuccessJsonHandleData（0x2e9d404 Contains →
-    0x2e9d43c get_Keys → 0x2e9d554 Int32::Parse）把 value 写进组对象的
-    +0x38；缺组会打 "CareerQuest list not exist id:0"（_log_full.txt:3890）。
-    """
-    groups = {}
-    for g in _career_grade_stats(d):
-        groups.setdefault(g["group"], []).append(g)
-    out = {}
-    for group in sorted(groups):
-        rows = sorted(groups[group], key=lambda x: (x["grade"], x["grade_id"]))
-        complete = [g for g in rows if g["complete"]]
-        current = complete[-1]["grade_id"] if complete else rows[0]["grade_id"]
-        out[str(group)] = str(current)
-    return out
-
-
-def _career_grade_list(d):
-    """Index/Quest / Index/listTodo 的 career_quest_grade：**数组**。
-
-    元素 {grade_id:int, accomplish_quest_ids:"逗号串"}。空串会被客户端
-    IsNullOrEmpty 分支记 NDL 错误（0x2e910b8），所以只下发有达标任务的档。
-    """
-    out = []
-    for g in _career_grade_stats(d):
-        ids = [qid for qid in g["done_ids"] if qid > 0]
-        if not ids:
-            continue
-        out.append({"grade_id": g["grade_id"],
-                    "accomplish_quest_ids": ",".join(str(x) for x in ids)})
-    return out
-
-
-def _career_ledger_load():
-    """领奖账本（data/career_claim_ledger.json）→ {"claimed": {...}}。"""
+def _career_legacy():
+    """读坏时停止发放，避免将坏账视为空账。"""
     try:
         with open(CAREER_CLAIM_LEDGER_FILE, encoding="utf-8") as f:
             data = json.load(f)
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    if not isinstance(data.get("claimed"), dict):
-        data["claimed"] = {}
-    return data
+        return None
+    if isinstance(data, dict) and isinstance(data.get("claimed"), dict):
+        return data["claimed"]
+    return None
 
 
-def _career_ledger_save(data):
-    """原子写账本（临时文件 + os.replace；路径是代码里的固定字面量）。"""
-    tmp = CAREER_CLAIM_LEDGER_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, sort_keys=True)
-    os.replace(tmp, CAREER_CLAIM_LEDGER_FILE)
+def _career_mail_fields(row, player, now, mid):
+    from .battle_settle import _mission_reward_mail_row
+    from .common import _prize_all_row
+    prize = _prize_all_row(row["prize_id"])
+    if not prize:
+        return None
+    # 沿用完整邮件行形状，保留 5079 的原始带参串。主键由生涯账本统一分配。
+    try:
+        letter = _mission_reward_mail_row(row["prize_id"], player, now, [], prize)
+    except (ValueError, TypeError):
+        return None
+    for k in ("gun_id", "skin"):
+        if letter[k] == "0":
+            letter[k] = ""
+    letter.update(id=str(mid), type="21", sub_id=str(row["id"]),
+                  end_time=str(min(2147483647, now + 10*365*86400)))
+    return letter
 
 
-def _career_claimed_ids():
-    """已领奖的生涯任务 id 集合。"""
-    claimed = _career_ledger_load()["claimed"]
-    return {_career_int(k) for k in claimed if str(k).isdigit()}
+def _career_reconcile(d, mails, legacy, *, issue):
+    """在 state 锁内核对两种历史凭据。领取入口只认已经存在的原信。"""
+    rows = _career_quest_rows()
+    book = d.setdefault(_CAREER_KEY, {})
+    done = book.setdefault("done", {})
+    paid = book.setdefault("paid", {})
+    ids = book.setdefault("mail_id", {})
+    player = str(state.ui(d).get("id") or "")
+    now = state.now()
+    used = Counter(_career_int(m.get("id")) for m in mails)
+    # 删信后的主键同样保留，不让迟到的旧单领命中新奖励。
+    reserved = set(used) | {_career_int(i) for i in ids.values()}
+    largest = max((i for i in reserved if 0 < i < 2147483647), default=0)
+    next_id = max(1000000, largest + 1)
+    originals = {}
+    received = {}
+    for pos, m in enumerate(mails):
+        if str(m.get("type")) != "21" or str(m.get("user_id") or player) != player:
+            continue
+        key = str(m.get("sub_id"))
+        if str(m.get("if_received")) == "1":
+            received[key] = _career_int(m.get("id"))
+        else:
+            originals.setdefault(key, []).append((pos, m))
+
+    ix = _career_progress_index(d)
+    # 保存有来源的非零历史下限。成就后置也记录同一事件，不能再相加。
+    for k in _CAREER_HISTORY:
+        if ix[0][k] > 0:
+            book.setdefault("events", {})[k] = ix[0][k]
+    counts = {}
+    for r in rows:
+        qid = r["id"]
+        key = str(qid)
+        if key in legacy or key in received:
+            paid[key] = 1
+            if 0 < received.get(key, 0) <= 2147483647:
+                ids.setdefault(key, received[key])
+        if key in paid:
+            done[key] = 1
+        actual = _career_actual(r, ix)
+        if key not in done and _career_unlocked(d, r, ix, done) and actual >= r["count"]:
+            done[key] = 1
+        counts[qid] = max(actual, r["count"]) if key in done else actual
+        if key not in done and _mi_int(d.get("user_info"), "lv") < _mi_int(r, "unlock_lv"):
+            counts[qid] = 0
+        if key not in done or key in paid:
+            continue
+        letters = originals.get(key, [])
+        if letters:
+            # 旧信补齐缺列，不续期、不解锁、不改变已有附件。碰撞的主键禁止领取。
+            valid = [(pos, m) for pos, m in letters
+                     if re.fullmatch(r"[1-9][0-9]{0,9}", str(m.get("id")))
+                     and int(m["id"]) <= 2147483647 and used[int(m["id"])] == 1]
+            if valid:
+                pos, letter = next((p for p in valid if int(p[1]["id"]) == ids.get(key)), valid[0])
+                mid = ids[key] = int(letter["id"])
+                if issue and (len(letter) < 34 or not isinstance(letter["id"], str)
+                              or letter["type"] != "21" or letter["sub_id"] != key):
+                    defaults = _career_mail_fields(r, player, now, mid)
+                    if defaults:
+                        mails[pos] = dict(defaults | letter, id=str(mid), type="21", sub_id=key)
+            else:
+                ids.pop(key, None)
+            continue
+        if not issue:
+            continue
+        # 上次 L1 已提交、邮件文件未写成时，尽量复用同一主键。
+        mid = ids.get(key)
+        if type(mid) is not int or not 0 < mid <= 2147483647 or mid in used:
+            if next_id >= 2147483647:
+                next_id = 1
+            while next_id in reserved:
+                next_id += 1
+            mid = next_id
+            next_id += 1
+        letter = _career_mail_fields(r, player, now, mid)
+        if letter:
+            mails.append(letter)
+            reserved.add(mid)
+            ids[key] = mid
+    return counts
 
 
-def _career_accomplish_csv(d, ix=None):
-    """Index/Quest 顶层 accomplish_quest_ids：已达标但未领奖的任务 id。"""
-    done = _career_done_ids(d, ix)
-    claimed = _career_claimed_ids()
-    return ",".join(str(qid) for qid in sorted(done) if qid not in claimed)
+def _career_save_mails(d, mails, *, paid_only=False):
+    """L1 是权威记录。只能在 L1 原子替换成功后刷新邮箱副本。"""
+    paid = d[_CAREER_KEY]["paid"]
+    player = str(state.ui(d).get("id") or "")
+    for i, m in enumerate(mails):
+        if (str(m.get("type")) == "21" and str(m.get("sub_id")) in paid
+                and str(m.get("user_id") or player) == player and str(m.get("if_received")) != "1"):
+            mails[i] = dict(m, if_received="1", if_read="1")
+    cached = mails_content(for_update=True)
+    if mails != cached:
+        old = cached[:]
+        cached[:] = mails
+        try:
+            _save_mails()
+        except OSError:
+            cached[:] = old
+            if not paid_only:
+                raise
+            # 奖励和 paid 已落盘，不能让重试成为再次发奖的理由。下次同步修复投影。
+            state.log_note("career mail projection deferred")
+
+
+def _career_snapshot(event=None):
+    """home、任务、待办和邮件使用同一时点的进度和邮件；无变化不写存档。"""
+    with state._lock:
+        d = state.load()
+        before = deepcopy(d.get(_CAREER_KEY))
+        if event:
+            _career_tick(d, (event,), 1)
+        mails = list(mails_content(for_update=True))
+        legacy = _career_legacy()
+        if legacy is None:
+            state.log_note("career ledger unreadable, awards suspended")
+        counts = _career_reconcile(d, mails, legacy or {}, issue=legacy is not None)
+        if d[_CAREER_KEY] != before:
+            state.save(d, "career sync")
+        _career_save_mails(d, mails)
+        return d, counts, _client_mails(mails, d)
+
+
+def _career_counts(counts):
+    groups = {}
+    for r in _career_quest_rows():
+        groups.setdefault(r["type"], {})[r["id"]] = counts[r["id"]]
+    # 506：条件行按 qid 定位，即使 condition 相同也保留各自的 id。
+    return {typ: (",".join("%d-%d" % pair for pair in progress.items())
+                  if typ.startswith("c_") or typ == "squad_get_chip"
+                  else str(max(progress.values())))
+            for typ, progress in groups.items()}
+
+
+def _career_grades(d):
+    """每组按 grade 顺序停在首个未领完的档；全领完显示 5169 末档。"""
+    paid = d[_CAREER_KEY]["paid"]
+    pending = {r["grade_id"] for r in _career_quest_rows() if str(r["id"]) not in paid}
+    groups = {}
+    for g in sorted(_career_grade_rows(), key=lambda x: (x["grade"], x["id"])):
+        groups.setdefault(str(g["group"]), []).append(g["id"])
+    return {k: str(next((i for i in grades if i in pending), grades[-1]))
+            for k, grades in groups.items()}
+
+
+def _career_grade_list(d):
+    done = d[_CAREER_KEY]["done"]
+    groups = {}
+    for r in _career_quest_rows():
+        if str(r["id"]) in done:
+            groups.setdefault(r["grade_id"], []).append(str(r["id"]))
+    return [{"grade_id": gid, "accomplish_quest_ids": ",".join(groups[gid])}
+            for gid in sorted(groups)]
+
+
+def _career_accomplish_csv(d):
+    book = d[_CAREER_KEY]
+    return ",".join(sorted(book["done"].keys() - book["paid"].keys(), key=int))
+
+
+def _career_claim(d, mails, *, grade=None, mid=None):
+    """三条领取路径在同一把 state._lock 内调用。邮件只选目标，发奖依据 5167→5079。"""
+    from .common import _career_grant
+    empty = {"career_mail_ids": []}
+    if not any(str(m.get("type")) == "21" and str(m.get("if_received")) != "1"
+               and (mid is None or str(m.get("id")) == mid) for m in mails):
+        return empty
+    legacy = _career_legacy()
+    if legacy is None:
+        return empty
+    _career_reconcile(d, mails, legacy, issue=False)
+    book = d[_CAREER_KEY]
+    rows = {str(r["id"]): r for r in _career_quest_rows()}
+    now = state.now()
+    player = str(state.ui(d).get("id") or "")
+    selected = {}
+    for m in mails:
+        key = str(m.get("sub_id"))
+        row = rows.get(key)
+        if (not row or str(m.get("type")) != "21" or str(m.get("user_id") or player) != player
+                or key in book["paid"] or key not in book["done"]
+                or book["mail_id"].get(key) != _mi_int(m, "id")
+                or (grade is not None and grade != row["grade_id"])
+                or (mid is not None and mid != str(m.get("id")))
+                or str(m.get("if_locked", 0)) != "0" or not _career_mail_open(m, now)):
+            continue
+        selected[key] = row
+    if not selected:
+        return empty
+    # 整批试算，未识别的列、坏参数、旧库存结构均不能触发部分发奖或销账。
+    trial = deepcopy(d)
+    try:
+        pkg = _career_grant(trial, [r["prize_id"] for r in selected.values()])
+    except (KeyError, ValueError, TypeError, AttributeError, IndexError, OSError):
+        state.log_note("career rejected qids=" + ",".join(selected))
+        return empty
+    trial[_CAREER_KEY]["paid"].update(dict.fromkeys(selected, 1))
+    pkg["career_mail_ids"] = [book["mail_id"][k] for k in selected]
+    d.update(trial)
+    return pkg
 
 
 # ---------------------------------------------------------------- 任务进度账本
@@ -652,9 +670,7 @@ def _refresh_count_csv(ids):
 #
 # 账本形状（data/quest_claim_ledger.json）：
 #   {"claimed": {"daily": {"<identity>": {"time": <epoch>}}, "weekly": {...}}}
-# 只记 daily / weekly 两类。生涯仍走 data/career_claim_ledger.json
-# （_career_ledger_load / _career_ledger_save），两本账**不搬、不双写**，
-# 避免 QuickGetQuestsResourceInMails 与 accomplishAllQuests 抢同一本账。
+# 只记 daily / weekly 两类，生涯奖励由 L1 内部记录防重。
 #
 # 周期判定只看记录里的 time，不额外存周期字段（账本形状保持上面那样）：
 # daily 用 _bj_day_start 比自然日，weekly 用 _quest_period_ends 比自然周。
@@ -860,7 +876,7 @@ def _quest_row_package(row):
 
 
 def _quest_claim_ids(req, *keys):
-    """请求里的待领任务 id 列表（宽解析，写法照 _career_claim_ids）。
+    """请求里的待领任务 id 列表（宽解析）。
 
     客户端本版本两个 Request 方法的请求体严格是单键
     {"daily_quest_id": int} / {"weekly_quest_id": int}（见
@@ -1238,18 +1254,16 @@ def index_quest(uid, req):
       - daily/weekly = DailyQuestOverallInfo；四个列表字段按 get_String 读，
         `daily_quest_list` 由 get_DailyArr 做 Split+Int32.Parse，空串会抛
         FormatException。
-      - career = dict，value 必须是**字符串**；值不含 '-' 时客户端走 get_Int。
-        键语义客户端谓词无法从反汇编判定，这里同时发 5167.type（218）与
-        5167.id（435）两套键 → 原始计数（详见 _career_counts）。
+      - career = type → 共享计数或 qid-count 列表（均为字符串）。
       - career_quest_grade = **数组** [{grade_id:int,
         accomplish_quest_ids:"逗号串"}]（0x2e90e8c Contains → 0x2e90ec8
         get_Count → 0x2e90f0c get_Item(int)）。
     """
-    d = state.load()
+    d, counts, _ = _career_snapshot()
     day_end, week_end = _quest_period_ends(state.now())
     return {"daily": _daily_block(d, _daily_state_get(uid), day_end),
             "weekly": _weekly_block(d, uid, week_end),
-            "career": _career_counts(d),
+            "career": _career_counts(counts),
             "career_quest_grade": _career_grade_list(d),
             "accomplish_quest_ids": _career_accomplish_csv(d),
             "user_id": str(state.ui(d).get("user_id") or uid or "")}
@@ -1340,8 +1354,9 @@ def index_list_todo(uid, req):
     这里回最小合法骨架：career_quest_grade 与 Index/Quest 同形（数组），
     其余容器给空数组 / 带 int 子键的空对象（Count<1 时客户端整段跳过）。
     """
-    d = state.load()
+    d, _, _ = _career_snapshot()
     return {
+        "accomplish_quest_ids": _career_accomplish_csv(d),
         "event_prize_level": [],
         "theater": {"ap": 0},
         "bingo": {"task_num": 0},
@@ -1353,109 +1368,22 @@ def index_list_todo(uid, req):
     }
 
 
-def _career_claim_ids(req):
-    """请求里的待领任务 id 列表（career_ids / career_quest_ids / quest_ids）。"""
-    raw = req.get("career_ids")
-    if raw is None:
-        raw = req.get("career_quest_ids")
-    if raw is None:
-        raw = req.get("quest_ids")
-    ids = []
-    if isinstance(raw, (list, tuple)):
-        for item in raw:
-            if isinstance(item, dict):
-                item = item.get("id") or item.get("quest_id")
-            qid = _career_int(item)
-            if qid > 0:
-                ids.append(qid)
-    elif isinstance(raw, str):
-        for part in raw.split(","):
-            qid = _career_int(part.strip())
-            if qid > 0:
-                ids.append(qid)
-    return ids
-
-
 @handler("Index/QuickGetQuestsResourceInMails")
 def quick_get_quests_resource_in_mails(uid, req):
-    """生涯/任务「一键领取」(RequestQuickGetResourceInQuests，gi 109955)。
-
-    请求（Request() VA 0x2818eac）：只有 {"type": int, "param": int}，第三个
-    string 不写出；生涯入口 CareerQuestController::GetAllPrize 传 type=21、
-    param=[CareerQuestController+0xdc]（档位 id）。为兼容抓包变体，这里也接受
-    career_ids / grade_id 别名。
-
-    响应（SuccessJsonHandleData VA 0x28196e8）：恒读 "Quest"（Package），
-    type==21 时再读 "career_mail_ids"（get_Count + 按下标遍历 ⇒ 必须是数组）。
-
-    发奖（2026-11-19 按用户口径改为**直接入库**）：每个达标且未领过的 5167
-    行按 prize_id（5079）展开成 Package，`_grant_package` 直接写进玩家仓库
-    （道具/枪/装备/妖精/家具/制服/皮肤逐类建行），并把同一个包合并进响应
-    `Quest` 让客户端弹「获得」。**不再生成奖励邮件**——「已领取」横幅由客户端
-    领奖成功回调触发，与邮件无关。career_mail_ids 保留原数组形状（type==21
-    时客户端 get_Count + 按下标遍历），元素改成 quest_id，只用于刷红点。
-    data/career_claim_ledger.json 记 quest_id → prize_id，重复请求幂等。
-    """
-    type_ = _career_int(req.get("type"))
-    if type_ not in (0, 21):
-        # 非生涯入口（每日/每周一键领取）不在这里发生涯奖。
-        return {"Quest": _package(), "career_mail_ids": []}
-
-    param = _career_int(req.get("param") or req.get("grade_id"))
-    d = state.load()
-    ix = _career_progress_index(d)
-    done = _career_done_ids(d, ix)
-    quest_by_id = {_career_int(r.get("id")): r for r in _career_quest_rows()}
-    ids = _career_claim_ids(req)
-    if not ids:
-        if param > 0:
-            ids = sorted(
-                qid for qid in done
-                if _career_int((quest_by_id.get(qid) or {}).get("grade_id"))
-                == param)
-        if not ids:
-            # param 没匹配到档位（或被省略）→ 按「一键领取全部」处理。
-            ids = sorted(done)
-
-    def apply(_d):
-        ledger = _career_ledger_load()
-        claimed = ledger["claimed"]
-        now = state.now()
-        total = _package()
-        made = []
-        seen = set()
-        for qid in ids:
-            if qid in seen or qid not in done:
-                continue
-            seen.add(qid)
-            key = str(qid)
-            if key in claimed:
-                continue
-            row = quest_by_id.get(qid)
-            if not row:
-                continue
-            prize_id = _career_int(row.get("prize_id"))
-            if prize_id <= 0:
-                continue
-            # 直接入库：_grant_package 会把 furniture/equips 回写成客户端要的
-            # 对象数组形态，返回值就是可以原样塞进响应 Quest 的包。
-            pkg = _grant_package(_d, _prize_package(prize_id))
-            _merge_package(total, pkg)
-            made.append(qid)
-            claimed[key] = {"prize_id": prize_id, "time": int(now),
-                            "direct": 1}
-        if made:
-            ledger["updated"] = int(now)
-            _career_ledger_save(ledger)
-        return made, total
-
-    made, quest_pkg = state.mutate(
-        apply, "Index/QuickGetQuestsResourceInMails type=%s ids=%d 直发"
-        % (type_, len(ids))) or ([], _package())
-    if made:
-        state.log_note("任务奖励直发仓库 quest_ids=%s" % (made,))
-    return {"Quest": quest_pkg,
-            "career_mail_ids": [str(q) for q in made]}
+    """只接受 506 生涯整档领取，不允许用旧列表字段或缺省档号扩大范围。"""
+    grade = req.get("param")
+    if (str(req.get("type")) != "21" or not re.fullmatch(r"[1-9][0-9]{0,8}", str(grade))
+            or int(grade) not in {g["id"] for g in _career_grade_rows()}
+            or any(k in req for k in ("career_ids", "career_quest_ids", "quest_ids", "grade_id"))):
+        return {"career_mail_ids": []}
+    with state._lock:
+        d = state.load()
+        mails = list(mails_content(for_update=True))
+        result = _career_claim(d, mails, grade=int(grade))
+        if result["career_mail_ids"]:
+            state.save(d, "Index/QuickGetQuestsResourceInMails grade=%s" % grade)
+            _career_save_mails(d, mails, paid_only=True)
+        return result
 
 
 # ---------------------------------------------------------------- 图鉴/任务/活动
@@ -1468,8 +1396,15 @@ def manual_read_list(uid, req):
 
 @handler("Index/achievement")
 def achievement(uid, req):
-    """成就（数据在 STC 5130 StcAchievement，用户进度暂无）。"""
-    return {"achievement_list": [], "list": []}
+    """成就进度（官方协议=一条182键进度记录，不是空列表）。
+
+    2026-12-20 实机取证：官方 Android 处理器是
+    RequestUpdateAchievement.SuccessJsonHandleData；官方 PC 内存中的真实
+    响应含 id/user_id、156种条件计数、accomplish_achievement_ids。
+    这里返回持久化的真实进度；回主界面时已强制同步并生成待领取奖励邮件。
+    """
+    import achievement_system as _ach
+    return _ach.sync(uid, "Index/achievement")
 
 
 @handler("Index/getEventInfo")
@@ -2289,5 +2224,4 @@ def friend_buy_mall_type9(uid, req):
     state.log_note("Friend/buyMallByType9 拒绝购买 id=%s"
                    "（无友情商店商品目录，回空 package）" % gid)
     return {"package": _package()}
-
 

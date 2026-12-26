@@ -5,11 +5,13 @@ import random
 
 import fixcost
 import state
+from .common import _rb_tick
 
 from .common import _advance_gun_exp, _gun_max_hp
 from .common import l1, stc, handler, _cache, _lock, _stc_objs, _stc_rows, _arg_int, _gun_row_by_id, _req_int, _fi_int, _ensure_plain_ack, _quest_tick, _game_config_int, STC_DIR, _gun_collect_add, _impulse_due, _new_gun_row, settle_impulse
-from .common import (_game_config_str, _item_num, _mi_int)
+from .common import (_game_config_str, _item_num, _mi_int, _stc_zip_rows)
 from .factory import _upgrade_act_type  # 缺 type 旧训练行的统一类型推断
+from .factory import _GiftReject, _gift_favor_gain, _book_target
 
 
 # ================================================================ A6 自律作战
@@ -377,18 +379,7 @@ def gun_quick_upgrade(uid, req):
 # 端点 URL 路径名尚未实抓（客户端 URL 常量在加密的 RequestUrls::.cctor），
 # 先按 URL 字段名注册 + 多别名兜底，实机走查时按 404 日志校正。
 
-TRAIN_EXP_PER_BOOK = 1000     # 每本训练报告书经验（实测按客户端面板校准）
-TRAIN_POWER_PER_BOOK = 100    # 每本消耗电池
-ITEM_TRAIN_REPORT = 9         # 训练报告书 item id（实测校准：面板数字对照 L1 行）
-TRAIN_SLOT_MAX = 4
-
-
-def _first_free_slot(rows, key="slot", n=TRAIN_SLOT_MAX):
-    used = {str(r.get(key)) for r in rows if isinstance(r, dict)}
-    for i in range(1, n + 1):
-        if str(i) not in used:
-            return i
-    return None
+ITEM_TRAIN_REPORT = 46        # 5000 sp_battle_report
 
 
 @handler("Gun/teamGun")
@@ -903,62 +894,122 @@ def index_fix_unbroken_targets(uid, req):
     return []
 
 
+class _SquadTrainReject(Exception):
+    """state.mutate 会保存正常返回的回调。拒单必须在保存前退出。"""
+
+
+def _train_positive(value):
+    from .shop import _positive_count
+    try:
+        return _positive_count(value)
+    except ValueError:
+        raise _SquadTrainReject from None
+
+
 @handler("Squad/train")
 @handler("Squad/SquadTraining")
 def squad_training(uid, req):
-    """梯队训练开始。本地移植口径：num 本训练报告书 → 立即加 exp=num×1000，
-    扣电池 num×100 与报告书 num 本；写 squad_train_act_info 行（客户端据此
-    显示训练中的梯队）。响应键：real_cost_power/real_cost_item/add_exp/life。"""
-    key = req.get("squad_with_user_id")
-    num = max(1, int(req.get("num") or 1))
-
+    """506 直接结算特种作战报告书。按整本计费，最后一本只加剩余经验。"""
     def apply(d):
-        row = _squad_row(d, key)
+        if not isinstance(req, dict):
+            raise _SquadTrainReject
+        key = _train_positive(req.get("squad_with_user_id"))
+        num = _train_positive(req.get("num"))
+        row = _book_target(d.get("squad_with_user_info"), key)
         if row is None:
-            return None
-        acts = d.setdefault("squad_train_act_info", [])
-        if not isinstance(acts, list):
-            acts = d["squad_train_act_info"] = []
-        slot = _first_free_slot(acts)
-        if slot is None:                       # 满了：挤掉第一格
-            acts.pop(0)
-            slot = _first_free_slot(acts) or 1
-        add_exp = num * TRAIN_EXP_PER_BOOK
-        row["squad_exp"] = str(int(row.get("squad_exp") or 0) + add_exp)
-        state.add_res(d, coin1=-num * TRAIN_POWER_PER_BOOK)
-        state.add_item(d, ITEM_TRAIN_REPORT, -num)
-        acts.append({"slot": slot, "user_id": state.ui(d).get("id"),
-                     "squad_with_user_id": str(row.get("id")),
-                     "start_time": state.now(), "num": num,
-                     "add_exp": add_exp, "is_quick": 0})
-        # 任务进度：梯队数据分析（5189 squad_data_analyse；面板 = 梯队→训练，
-        # 用训练报告书换经验）。本端点直接加经验并扣报告书，是「一次训练」的
-        # 落账点（Squad/trainFinish 只是清 act 行，不再加经验）。
-        _quest_tick(d, "squad_data_analyse")
-        return {"row": row, "slot": slot, "add_exp": add_exp,
-                "cost_power": num * TRAIN_POWER_PER_BOOK,
-                "cost_item": num}
+            raise _SquadTrainReject
 
-    out = state.mutate(apply, "Squad/SquadTraining key=%s num=%d" % (key, num))
-    if out is None:
-        return {"error": "no squad"}
-    d = state.load()
-    resp = _squad_tables(d)
-    resp.update({"real_cost_power": out["cost_power"],
-                 "real_cost_item": out["cost_item"],
-                 "add_exp": out["add_exp"],
-                 "life": out["row"].get("life"),
-                 "level": out["row"].get("squad_level"),
-                 "exp": out["row"].get("squad_exp")})
-    return resp
+        # 5013 Squad_exp 的前两列为等级、累计经验。缺表时不能只扣书不升级。
+        curve = _stc_zip_rows(5013)
+        limit = _game_config_int("squad_lv_max", 100)
+        per = _game_config_int("squad_spreport_exp", 3000)
+        ratio = _game_config_int("squad_spreport_battery", 3)
+        if (per <= 0 or ratio <= 0 or not curve or len(curve) != limit
+                or any(len(r) < 2 or r[0] != i for i, r in enumerate(curve, 1))):
+            raise _SquadTrainReject
+        exp = _fi_int(row.get("squad_exp"), -1)
+        lv = _fi_int(row.get("squad_level"))
+        left = curve[-1][1] - exp
+        power = (num + ratio - 1) // ratio
+        if (not 1 <= lv < limit or exp < 0 or left <= 0 or num > (left + per - 1) // per
+                or _item_num(d, ITEM_TRAIN_REPORT) < num or _item_num(d, SQUAD_BATTERY_ITEM) < power):
+            raise _SquadTrainReject
+
+        gain = min(left, num * per)
+        total = exp + gain
+        new_lv = max(r[0] for r in curve if r[1] <= total)
+        state.add_item(d, ITEM_TRAIN_REPORT, -num)
+        state.add_item(d, SQUAD_BATTERY_ITEM, -power)
+        row["squad_exp"] = str(total)
+        row["squad_level"] = str(max(lv, new_lv))
+        _rb_tick(d, "consume_build_coin", n=power)
+        _quest_tick(d, "squad_data_analyse")
+        # set_exp 更新等级及属性，当前生命另由回包赋值。未证实回血规则，保留原值。
+        resp = _squad_tables(d)
+        resp.update({"real_cost_power": power, "real_cost_item": num,
+                     "add_exp": gain, "life": _fi_int(row.get("life")),
+                     "level": row["squad_level"], "exp": row["squad_exp"]})
+        return resp
+
+    try:
+        return state.mutate(apply, "Squad/train")
+    except _SquadTrainReject:
+        # 506 成功分支无条件取四个整型键，走网关已有的明文错误出口。
+        return {"__raw_text__": "error:202|训练失败，请检查重装部队、经验上限和物资数量。"}
+
+
+@handler("Squad/trainGiveUp")
+def squad_train_give_up(uid, req):
+    """仅处理旧槽位。506 0x263aeec 按 item_506、item_46 的增量加回。"""
+    def apply(d):
+        if not isinstance(req, dict):
+            raise _SquadTrainReject
+        slot = _train_positive(req.get("train_slot"))
+        acts = d.get("squad_train_act_info")
+        if not isinstance(acts, list):
+            raise _SquadTrainReject
+        hits = [a for a in acts if isinstance(a, dict)
+                and str(a.get("squad_train_slot", a.get("slot"))) == str(slot)]
+        if len(hits) != 1:
+            raise _SquadTrainReject
+        act = hits[0]
+        key = _train_positive(act.get("squad_with_user_id"))
+        squad = _book_target(d.get("squad_with_user_info"), key)
+        if squad is None or ("end_time" in act and _fi_int(act["end_time"]) <= state.now()):
+            raise _SquadTrainReject
+
+        # 仅采用服务端动作中成对记录的退款额或实扣额，不能信请求或从经验反推。
+        if "item_506" in act or "item_46" in act:
+            power = _train_positive(act.get("item_506"))
+            books = _train_positive(act.get("item_46"))
+        elif "real_cost_power" in act or "real_cost_item" in act:
+            power = _train_positive(act.get("real_cost_power"))
+            books = _train_positive(act.get("real_cost_item"))
+        elif ("start_time" in act and "end_time" not in act and "is_quick" in act
+              and _fi_int(act.get("add_exp")) == 1000 * _train_positive(act.get("num"))):
+            # 旧模拟已发经验且扣的是胶囊和 coin1，清动作不能凭空增发 46 / 506。
+            power = books = 0
+        else:
+            raise _SquadTrainReject
+        if books:
+            state.add_item(d, ITEM_TRAIN_REPORT, books)
+            state.add_item(d, SQUAD_BATTERY_ITEM, power)
+        acts.remove(act)
+        resp = _squad_tables(d)
+        resp.update({"item_506": power, "item_46": books, "add_exp": 0,
+                     "life": _fi_int(squad.get("life"))})
+        return resp
+
+    try:
+        return state.mutate(apply, "Squad/trainGiveUp")
+    except _SquadTrainReject:
+        return {"__raw_text__": "error:202|无法放弃训练，请检查槽位和训练记录。"}
 
 
 @handler("Squad/trainFinish")
-@handler("Squad/trainGiveUp")
 @handler("Squad/SquadTrainFinish")
 def squad_train_finish(uid, req):
-    """训练完成/领取（{train_slot, if_quick}）与放弃（{train_slot}，同函数）。
-    经验在开始时已入账（本地移植口径），这里只清 act 行并把该次的经验原样回报。
+    """训练完成/领取（{train_slot, if_quick}）。放弃走独立的精确匹配与退款事务。
 
     槽位口径：**命中（slot 相等）即删，不命中删第一条**（防止 act 残留导致客户端
     重发）。唯一实抓（mission_bodies.log 10-11 18:49:18）是 {"train_slot":1,...}
@@ -967,10 +1018,7 @@ def squad_train_finish(uid, req):
     响应键来自反汇编（2026-10-12）：
       · RequestSquadTrainFinish::SuccessJsonHandleData(0x263a918) 末尾
         json["life"].GetInt() → Squad::set_life；键缺失 get_Item 返回空引用直接
-        抛异常，所以根必须带 life（取本次 act 行所属梯队的 life）。
-      · RequestSquadTrainGiveUp::SuccessJsonHandleData(0x263aeec) 读
-        "item_500"（建造币）与 "item_46"（梯队报告）累加到本地；本地移植放弃不退料，
-        回 0 让加成成为 no-op（缺键同样会抛空引用）。"""
+        抛异常，所以根必须带 life（取本次 act 行所属梯队的 life）。"""
     slot = str(int(req.get("train_slot") or req.get("skill_slot") or 0))
 
     def apply(d):
@@ -1345,6 +1393,7 @@ def squad_chip_strengthen(uid, req):
         # 只有真的吃到至少一枚（eaten 非空）才算一次，空提交不记。
         if eaten:
             _quest_tick(d, "squad_eat_chip")
+            _rb_tick(d, "squad_eat_chip_num", n=len(eaten))
         return {"why": "", "add": add_exp, "eaten": eaten}
 
     res = state.mutate(apply, "Squad/SquadChipStrengthen chip=%s foods=%s"
@@ -3275,6 +3324,27 @@ def _automission_team_fairies(d, team_ids):
             and str(f.get("team_id")) in teams]
 
 
+def _automission_gun_exp(row, gun, batches, team_count):
+    """自律面板显示参战人形经验之和。1-1 单编制三人三次 = 180 + 150 + 150。"""
+    from .battle_settle import (GUN_EXP_LEADER_BONUS, GUN_EXP_OVER_40_FLAT,
+                                _gun_decay_factor)
+    base = max(0, _mi_int(row, "experience")) * 10 / max(1, team_count)
+    if not base:
+        return 0
+    # 自律衰减起点按推荐等级加 10 估算，高等级区间沿用战斗衰减。
+    level = _mi_int(gun, "gun_level", 1)
+    expected = _mi_int(row, "expect_gun_level")
+    if expected > 0 and level > expected + 10:
+        decay = _gun_decay_factor(level, expected + 10)
+        if decay is None:
+            return GUN_EXP_OVER_40_FLAT * batches
+        base *= decay
+    if _mi_int(gun, "location") == 1:
+        base *= GUN_EXP_LEADER_BONUS
+    links = max(1, _mi_int(gun, "number", 1))
+    return int(base * (links + 1) / 2 + 0.5) * batches
+
+
 def _automission_settle(d, mid, number, team_ids):
     """按 5039 发奖：四资源 / 指挥官经验 / 人形 / 装备 / 组件 / 全局经验。
 
@@ -3360,26 +3430,28 @@ def _automission_settle(d, mid, number, team_ids):
     # 记（每 _new_component_row 一次 +=1），无掉落/池空不记。
     if comp_made:
         _quest_tick(d, "get_vehicle_component", n=comp_made)
-    # 参战枪/妖精经验（基数 = 5039.experience；官方逐级公式未找到）
-    per_gun = _mi_int(row, "experience") * batches
+    # 每梯队平分基础战斗经验，按成员分别计算并仅返回实际入账值。
+    team_count = len(set(_parse_team_ids(team_ids)))
     for g in _automission_team_guns(d, team_ids):
-        credited = _advance_gun_exp(g, per_gun)
+        gained = _automission_gun_exp(row, g, batches, team_count)
+        credited = _advance_gun_exp(g, gained, d)
         out["add_gun_exp"].append({
             "gun_with_user_id": int(g.get("id") or 0),
             "gun_exp": credited,
             "gun_life": int(g.get("life") or 0),
         })
+    fairy_gain = user_exp  # 保留既有妖精经验口径。
     for f in _automission_team_fairies(d, team_ids):
         try:
             old = int(f.get("fairy_exp") or 0)
         except (TypeError, ValueError):
             old = 0
-        new = old + per_gun
+        new = old + fairy_gain
         f["fairy_exp"] = str(new)
         f["fairy_lv"] = str(min(100, _fairy_lv_by_exp(new)))
         out["add_fairy_exp"].append({
             "fairy_with_user_id": int(f.get("id") or 0),
-            "fairy_exp": int(per_gun),
+            "fairy_exp": int(fairy_gain),
         })
     # 抽奖事件（draw_event_id 非 0）
     draw = _mi_int(row, "draw_event_id")
@@ -3392,10 +3464,6 @@ def _automission_settle(d, mid, number, team_ids):
     if effect:
         print("[automission] mid=%s team_effect gate=%s (未拦截)" % (mid, effect),
               flush=True)
-    if _mi_int(row, "expect_gun_level"):
-        # 官方掉落池等级过滤/经验缩放公式未找到，先只记录（CBT-10）。
-        print("[automission] mid=%s expect_gun_level=%s (未参与公式)"
-              % (mid, _mi_int(row, "expect_gun_level")), flush=True)
     return out
 
 
@@ -3592,7 +3660,7 @@ def dorm_gift_to_sangvis(uid, req):
     add_favor/sangvis_exp → 客户端本地 favor/exp 不刷新、sangvis_level 永不变化。
 
     G-S5 加固同 dorm_gift_to_gun：脏参数/未知道具/库存不足 → {"status": 0} 且零改动；
-    先扣库存再加好感/经验；封顶仍扣礼物（客户端本地无条件扣减，服务端须同步）。
+    在锁内先算好感和经验增量。两者均为零时拒单，由网关阻断本地扣减。
 
     **未做的一处**：rules③ 要求「同步 life」（客户端按新旧等级上限按比例重算），
     但「等级 → 最大生命」的表在客户端（GF.Battle.Gun::GetMaxLifeByNumber），
@@ -3622,36 +3690,31 @@ def dorm_gift_to_sangvis(uid, req):
                 row = s
                 break
         if row is None:
-            return None
-        if not _gift_consume(d, item_id, num):
-            return None
-        if add:
-            _favor_add(row, add)
-        if exp_add:
-            try:
-                old = int(row.get("sangvis_exp") or 0)
-            except (TypeError, ValueError):
-                old = 0
+            raise _GiftReject
+        gain = _gift_favor_gain(row, add)
+        favor_now = _fi_int(row.get("favor")) + gain
+        exp_now = _fi_int(row.get("sangvis_exp"))
+        credited = 0
+        if exp_add > 0 and _fi_int(row.get("sangvis_level")) < _game_config_int("sangvis_lv_max", 100):
             cap = _game_config_int("max_sangvis_exp", SANGVIS_MAX_EXP_DEFAULT)
-            new = min(old + exp_add, cap) if cap > 0 else old + exp_add
-            row["sangvis_exp"] = str(new)
-            row["sangvis_level"] = str(_sangvis_level_of(new))
-        try:
-            favor_now = int(row.get("favor") or 0)
-        except (TypeError, ValueError):
-            favor_now = 0
-        try:
-            exp_now = int(row.get("sangvis_exp") or 0)
-        except (TypeError, ValueError):
-            exp_now = 0
+            credited = max(0, min(exp_add, cap - exp_now))
+        if not (gain or credited) or not _gift_consume(d, item_id, num):
+            raise _GiftReject
+        if gain:
+            row["favor"] = str(favor_now)
+        if credited:
+            exp_now += credited
+            row["sangvis_exp"] = str(exp_now)
+            row["sangvis_level"] = str(_sangvis_level_of(exp_now))
         # 任务进度：5188 identity=21「赠送 N 次礼物」（type=gift, count=1）。
         # 与 Dorm/giftToGun 同口径；铁血送礼也算「送礼」。
         _quest_tick(d, "gift")
-        return {"favor": favor_now, "exp": exp_now, "add": add}
+        return {"favor": favor_now, "exp": exp_now, "add": gain}
 
-    out = state.mutate(apply, "Dorm/giftToSangvis sv=%s item=%d num=%d add=%d exp=%d"
-                       % (sv_key, item_id, num, add, exp_add))
-    if out is None:
+    try:
+        out = state.mutate(apply, "Dorm/giftToSangvis sv=%s item=%d num=%d"
+                           % (sv_key, item_id, num))
+    except _GiftReject:
         return {"status": 0}
     d = state.load()
     try:

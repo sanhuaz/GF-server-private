@@ -3751,11 +3751,12 @@ def _r13_fake_l1():
 
 def item59():
     """R13 前线协议换期滚动：缺行自动建、旧期标 expired、pt 每期重置、
-    extra_bonus 按行、type=1/2 领奖响应数组形状不回退、期号不写死。
+    extra_bonus 按行、单级新领回数组、空手无等级键、期号不写死。
 
     期号运行时取自 _bp_current_id()（表 5187 配置驱动），断言与真实
     日期解耦——换期后本条目无需改码继续有效。"""
-    import time as _time
+    from unittest.mock import patch
+    from handlers_impl import shop
     cur = str(H._bp_current_id())
     check(cur and cur != "43",
           "当期期号=%r（应取自配置且已滚过 43 期手工补档）" % (cur,))
@@ -3781,7 +3782,7 @@ def item59():
     d = _r13_fake_l1()
     row = H._bp_ensure_row(d, cur)
     check(row["battlepass_id"] == cur and row["free_bonus"] == ""
-          and row["paid_bonus"] == "0" and row["extra_bonus"] == "0"
+          and row["paid_bonus"] == "" and row["extra_bonus"] == "0"
           and row["is_expired"] == "0" and row["user_id"] == "9900001"
           and str(row["id"]).isdigit(),
           "新建当期行字段不合模板: %r" % (row,))
@@ -3812,7 +3813,8 @@ def item59():
     # ---- 端点接线（l1_stub 假档，不落盘） ----
     # Battlepass/index：缺当期行自动建 + pt 视图按当期口径
     fake = _r13_fake_l1()
-    with l1_stub(fake):
+    # 拆分后 index 在 shop 模块内取 l1，随验收器一起指向假档。
+    with l1_stub(fake), patch.object(shop, "l1", H.l1):
         resp = H.battlepass_index(9900001, {})
     new_rows = [r for r in resp["battlepass_with_user"]
                 if str(r["battlepass_id"]) == cur]
@@ -3832,7 +3834,7 @@ def item59():
           and isinstance(resp["paid_bonus"], dict)
           and isinstance(resp["extra_bonus"], dict),
           "getAllBonus 三键必须字典（客户端 AddData 口径）: %r" % (resp,))
-    check("1" in resp["free_bonus"] and resp["paid_bonus"] == {},
+    check(isinstance(resp["free_bonus"].get("1"), dict) and resp["paid_bonus"] == {},
           "免费轨按当期等级发、付费轨按行未解锁不发: %r" % (resp,))
     gifts = [g for g in fake.get("gift_with_user_info") or []
              if str(g.get("item_id")) == "200001"]
@@ -3858,15 +3860,15 @@ def item59():
               if str(i["item_id"]) == "140085"]
     check(marker and int(marker[0]["number"]) >= 2,
           "type=99 道具 140085 应照发（PlayerFlags 兼容）: %r" % (marker,))
-    check("1" in resp2["paid_bonus"],
+    check(isinstance(resp2["paid_bonus"].get("1"), dict),
           "解锁后一键领取应发付费轨: %r" % (resp2["paid_bonus"],))
 
-    # ---- 领奖响应形状不回退：type=1 值必须是数组 ["lv:奖包id"] ----
+    # ---- type=1 首次领取值为非空数组，未新领则不返回等级键 ----
     cfg = H.battlepass_rewards()[cur]
     tmap = H._level_map(cfg.get("free"))
     lv_grant = min(x for x in tmap if x > 1)      # 第一个 >1 级（奖包非空档）
     fake = _r13_fake_l1()
-    with l1_stub(fake):
+    with l1_stub(fake), patch.object(shop, "l1", H.l1):
         H.battlepass_index(9900001, {})            # 建行（基数 810）
         fake["battlepass_pt_item"]["10606"] = str(810 + 30 * lv_grant)
         r1 = H.battlepass_get_bonus(9900001,
@@ -3881,9 +3883,9 @@ def item59():
     want = ["%d:%d" % (lv_grant, tmap[lv_grant])]
     check(r1 == {"bonus": {str(lv_grant): want}},
           "type=1 首领响应值必须是数组 %r: %r" % (want, r1))
-    check(r1b == {"bonus": {str(lv_grant): []}}, "type=1 幂等应空数组: %r" % (r1b,))
-    check(r1hi == {"bonus": {"45": []}},
-          "type=1 超等级/不可领应空数组（不回 int）: %r" % (r1hi,))
+    check(r1b == {"bonus": {}}, "type=1 幂等不能再带等级键: %r" % (r1b,))
+    check(r1hi == {"bonus": {}},
+          "type=1 超等级/不可领不能带等级键: %r" % (r1hi,))
     cur_row = next(r for r in fake["battlepass_with_user"]
                    if str(r["battlepass_id"]) == cur)
     check(str(lv_grant) in cur_row["free_bonus"].split(","),
@@ -3907,8 +3909,8 @@ def item59():
             "快照 810 → 当期 pt=0/等级 1、+90 → 等级 4；index/getAllBonus/"
             "getBonus 三端点接线（缺省期号兜底当期）；付费解锁按行（140085 "
             "在手也不解锁、type=99 扣钻一次写行、道具照发、二次购买幂等、"
-            "解锁后一键领发付费轨）；type=1 首领 %r / 幂等 [] / 超等级 [] 数组"
-            "形状不回退；滚动函数体无期号字面量（仅 30/45/10606 口径常量）。"
+            "解锁后一键领发付费轨）；type=1 首次领取 %r，幂等与超等级无等级键。"
+            "滚动函数体无期号字面量（仅 30/45/10606 口径常量）。"
             % (want,))
 
 

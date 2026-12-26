@@ -66,8 +66,13 @@ def default_state():
 def catalog():
     with open(CATALOG_FILE, encoding="utf-8") as f:
         raw = json.load(f)
+    campaigns = {x["key"]: x for x in raw.get("campaigns", [])}
+    # 启动器可能恢复旧目录。5016 中猎兔行动的首关是 10027，10026 是第二关。
+    rabbit = campaigns.get("c_-8")
+    if rabbit and rabbit.get("first_mission") == 10026:
+        rabbit["first_mission"] = 10027
     return {
-        "campaigns": {x["key"]: x for x in raw.get("campaigns", [])},
+        "campaigns": campaigns,
         "campaigns_list": raw.get("campaigns", []),
         "prizes": {int(x["id"]): x for x in raw.get("prizes", [])},
         "prizes_list": raw.get("prizes", []),
@@ -82,6 +87,38 @@ def catalog():
         "shops": {int(x["cur"]): x for x in raw.get("shops", [])},
         "shops_list": raw.get("shops", []),
     }
+
+
+@lru_cache(maxsize=1)
+def mission_campaigns():
+    """目录决定可开关范围。5074 还含独立常驻和逗号分隔的多入口。"""
+    groups = {k: dict(a, entries=[a["first_mission"]])
+              for k, a in catalog()["campaigns"].items()}
+    members = {c: k for k, a in groups.items() for c in a["campaigns"]}
+    path = STC_ORIG_ZIP if os.path.isfile(STC_ORIG_ZIP) else STC_ZIP
+    if os.path.isfile(path):
+        with zipfile.ZipFile(path) as archive:
+            rows = decode_stc(archive.read("5074.stc"))[2]
+        for row in rows:
+            camps = [int(c) for c in _stc_str(row[2]).split(",") if c]
+            entries = [int(m) for m in _stc_str(row[7]).split(",") if m]
+            if not camps or not entries:
+                continue
+            key = members.get(camps[0])
+            if key is None and row[1] == 2 and all(c < 0 for c in camps):
+                groups[camps[0]] = dict(campaigns=camps, entries=entries, orig_type=2)
+            elif key is not None and entries[0] == groups[key]["first_mission"]:
+                # 同一目录组的次级战役仍需 5016 钥匙（如 -79 下的 -40405）。
+                groups[key]["entries"] = entries
+    return groups
+
+
+def open_campaigns(st=None):
+    modes = (load_state() if st is None else st)["campaigns"]
+    return {key for key, item in mission_campaigns().items()
+            if modes.get(key, "permanent" if item["orig_type"] == 2 else "closed")
+            in ("limited", "permanent")}
+
 
 
 def validate_state(raw):
@@ -402,7 +439,7 @@ def _patch_5074_5233(st, blob5074, blob5233, start_s, end_s):
         for tok in _stc_str(r[2]).split(","):
             tok = tok.strip()
             if tok:
-                by_camp_74[int(tok)] = r
+                by_camp_74.setdefault(int(tok), []).append(r)
 
     removed_33 = set()
     need_add_33 = []  # (camp_id, item)
@@ -413,10 +450,10 @@ def _patch_5074_5233(st, blob5074, blob5233, start_s, end_s):
         existing74 = []
         seen_ids = set()
         for c in cs:
-            r = by_camp_74.get(c)
-            if r is not None and id(r) not in seen_ids:
-                seen_ids.add(id(r))
-                existing74.append(r)
+            for r in by_camp_74.get(c, ()):
+                if id(r) not in seen_ids:
+                    seen_ids.add(id(r))
+                    existing74.append(r)
 
         if mode == "limited":
             if existing74:
@@ -443,7 +480,7 @@ def _patch_5074_5233(st, blob5074, blob5233, start_s, end_s):
                 ]
                 rows74.append(new_r)
                 for c in cs:
-                    by_camp_74[c] = new_r
+                    by_camp_74[c] = [new_r]
         elif mode == "permanent":
             if existing74:
                 for r in existing74:
@@ -649,6 +686,29 @@ def _patch_catchdata(st, raw_cd, start_s, end_s):
     return _xor_bytes(gzip.compress(new_plain, compresslevel=6))
 
 
+def _patch_5180(blob, prize_blob, now=None):
+    """仅清已到期的调用函和随机箱。商店 98049–98060 装扮券也在 type 2 内。"""
+    tid, types, rows = decode_stc(blob)
+    gun_prizes = {p[0] for p in decode_stc(prize_blob)[2]
+                  if _stc_str(p[10]) not in ("", "0")}
+    current = datetime.datetime.fromtimestamp(time.time() if now is None else now, BJ_TZ)
+    changed = False
+    for row in rows:
+        if row[1] != 2 and not (row[1] == 1 and row[4] in gun_prizes):
+            continue
+        due = _stc_str(row[6]).strip()
+        if not due:
+            continue
+        try:
+            expiry = datetime.datetime.strptime(due, "%Y/%m/%d %H:%M:%S").replace(tzinfo=BJ_TZ)
+        except ValueError:
+            continue
+        if expiry <= current:
+            _set_stc_str(row, 6, "")
+            changed = True
+    return encode_stc(tid, types, rows) if changed else None
+
+
 def _write_stc_version(ver):
     tmp = STC_VERSION_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -663,6 +723,9 @@ def rebuild_stc(st, now=None):
         start_s, end_s, close_s = _active_window(now)
         replacements = {}
         with zipfile.ZipFile(STC_ORIG_ZIP, "r") as zin:
+            b80 = _patch_5180(zin.read("5180.stc"), zin.read("5079.stc"), now)
+            if b80 is not None:
+                replacements["5180.stc"] = b80
             if st["campaigns"]:
                 b74, b33 = _patch_5074_5233(
                     st, zin.read("5074.stc"), zin.read("5233.stc"), start_s, end_s)
@@ -946,8 +1009,6 @@ def patch_l1_for_response(l1_text, now=None):
     rb = st["returnback"]
     opened_camps = [k for k, v in st["campaigns"].items() if v in ("limited", "permanent")]
     shop_rows = active_shop_rows(st)
-    if not has_buffs and rb == "default" and not opened_camps and not shop_rows:
-        return l1_text
     try:
         d = json.loads(l1_text)
     except ValueError:
@@ -1068,5 +1129,9 @@ def patch_l1_for_response(l1_text, now=None):
                         "counter": "0",
                     })
                     have.add(str(fm))
+
+    # 4. 补齐常驻与多入口，校正已有行并隐藏关闭的战役。
+    from handlers_impl.battle_settle import _event_overlay
+    _event_overlay(d, st)
 
     return json.dumps(d, ensure_ascii=False, separators=(",", ":"))

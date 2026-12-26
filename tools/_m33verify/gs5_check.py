@@ -13,7 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-SERVER = r"D:\claude\gf\gfserver\server"
+SERVER = str(Path(__file__).resolve().parents[2] / "server")
 sys.path.insert(0, SERVER)
 
 import state          # noqa: E402
@@ -53,7 +53,7 @@ def setup(gift_number="5", gift_rows=True, gun_favor="1000000",
         "user_info": {"id": UID},
         "gun_with_user_info": [
             {"id": "1001", "gun_id": "1", "favor": gun_favor,
-             "favor_toplimit": gun_topl},
+             "favor_toplimit": gun_topl, "soul_bond": "1"},
             {"id": "1002", "gun_id": "2", "favor": "0",
              "favor_toplimit": "1000000"},
         ],
@@ -93,9 +93,10 @@ r = handlers.dispatch("Dorm/giftToGun", UID,
 d = l1_now()
 check("favor +10000", gun(d)["favor"] == "1010000", gun(d)["favor"])
 check("礼物 5→4", gift_num(d) == "4", gift_num(d))
-check("响应四键",
-      sorted(r) == ["gift_with_user_info", "gun_with_user_info",
-                    "item_with_user_info", "user_info"], repr(sorted(r)))
+check("好感响应七键及实增量",
+      sorted(r) == ["add_favor", "all_favorup_gun", "gf_gift_after", "gift_with_user_info",
+                    "gun_with_user_info", "item_with_user_info", "user_info"]
+      and r["add_favor"] == 10000, repr(sorted(r)))
 
 setup("5")
 handlers.dispatch("Dorm/giftToSangvis", UID,
@@ -169,13 +170,13 @@ d = l1_now()
 check("x3 → +30000", gun(d, "1002")["favor"] == "30000", gun(d, "1002")["favor"])
 check("x3 → 礼物 5→2", gift_num(d) == "2", gift_num(d))
 
-setup("5", gun_favor="2000000", gun_topl="2000000")
-handlers.dispatch("Dorm/giftToGun", UID,
-                  {"item_id": 100003, "gun_with_user_id": 1001, "num": 1})
+setup("5", gun_favor="1500000", gun_topl="2000000")
+r = handlers.dispatch("Dorm/giftToGun", UID,
+                      {"item_id": 100003, "gun_with_user_id": 1001, "num": 1})
 d = l1_now()
-check("封顶 favor 不变", gun(d)["favor"] == "2000000", gun(d)["favor"])
-check("封顶仍扣礼物（客户端本地无条件扣，服务端须同步）",
-      gift_num(d) == "4", gift_num(d))
+check("已誓约非三改封顶拒单", r == {"status": 0}, repr(r))
+check("封顶 favor 不变", gun(d)["favor"] == "1500000", gun(d)["favor"])
+check("封顶不扣礼物（网关走 202，跳过成功回调）", gift_num(d) == "5", gift_num(d))
 
 print("== 6. 未知人形/铁血 → status 0")
 setup("5")

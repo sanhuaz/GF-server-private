@@ -655,6 +655,15 @@ def _admin_swap_save(items, exclude=None):
         try:
             shutil.copy2(src_path, tmp)
             os.replace(tmp, dst)
+            if rel == "content/player/l1.json":
+                # copy2 保留旧时间戳。换档后不能让等时旧档命中登录或业务缓存。
+                from handlers_impl import common
+                with common._lock:
+                    common._cache.pop("l1", None)
+                with _L1_LOCK:
+                    _L1_CACHE.update(mtime=None, text=None)
+                with _UID_LOCK:
+                    _UID_CACHE.update(mtime=None, uid=None)
         except BaseException:
             try:
                 os.unlink(tmp)
@@ -861,7 +870,6 @@ def _admin_apply_slot(name):
                         path = os.path.join(BASE, rel)
                         if os.path.isfile(path):
                             os.remove(path)
-                _UID_CACHE.update(mtime=None, uid=None)
                 try:
                     from handlers_impl.battle import _BATTLE, _load_battle_state, BATTLE_AP_PER_TURN
                     _BATTLE.clear()
@@ -1045,6 +1053,9 @@ PLAIN_ACK_ROUTES = {"Gun/teamGun", "Gun/teamGuns", "Gun/exchangeTeam",
                     # （requests.log:165689 实抓 {"type":10,"num":1} 落兜底
                     # 后客户端即弹此窗）。handler 见 handlers.mall_gem_to_max。
                     "Mall/gemToMax",
+                    # 工厂补缺曾收到 # 信封后报错重登。APPROX：比照 CheckONE
+                    # 成功只回 []，拒单走 __raw_text__，待实测购买回调。
+                    "Mall/quickBuyResource",
                     # 人形/重装特效开关（2026-10-13 反汇编定案）：
                     # RequestOnSpecialEffect::SuccessHandleData（meta 95574 /
                     # VA 0x2ea572c）、RequestOffSpecialEffect（meta 95577 /
@@ -1240,6 +1251,9 @@ PLAIN_ACK_ROUTES = {"Gun/teamGun", "Gun/teamGuns", "Gun/exchangeTeam",
                     "Index/changeAdjutant", "Index/cheat",
                     "Index/checkOrder", "Index/logCheatContent",
                     "Index/modName", "Index/noticeRead", "Index/quickFix",
+                    # 506 的名片保存回调均走 CheckONE，读取名片仍走 JSON。
+                    "Friend/setTeam", "Friend/setCard", "Friend/setIntro",
+                    "Friend/setMedal", "Friend/setMedalIsVisible", "Friend/setDorm",
                     "Index/setMailLock", "Index/tips", "Index/transferZone",
                     # Outhouse/ 后勤建筑
                     "Outhouse/establish_upgrade",
@@ -1463,6 +1477,7 @@ _CDN_FILES = {}
 # 兜底匹配用清单导出的内容名表（data/android_keys.json，tools/trim_manifest.py
 # --emit keys 生成）：取请求名的最长匹配内容名，再找以它结尾的产物文件。
 ANDROID_DIR = os.path.join(CDN_DIR, "android3060")
+
 ANDROID_KEYS_FILE = os.path.join(BASE, "data", "android_keys.json")
 _ANDROID_FILES = {}
 _ANDROID_KEYS = []
@@ -3139,6 +3154,11 @@ class Handler(BaseHTTPRequestHandler):
             mu = handlers.settle_mission_unlocks_now()
             if mu:
                 logline("   -> 登录结算：主线解锁/首通邮件补齐 %d 项" % mu)
+            # 新号模板的 mission-key 表不能为空；按静态钥匙定义补零值骨架，
+            # 否则下一关 mission 行虽已解锁，客户端列表仍显示「情报未解锁」。
+            mk = handlers.settle_mission_key_schema_now()
+            if mk:
+                logline("   -> 登录结算：新号补 mission-key 零值骨架 %d 项" % mk)
             # 人形编队预设槽键：旧代码按请求原键 gun1..gun5 落库，客户端
             # 重登后只认数字键 "1".."5"（预设显示为空）→ 一次性归一。
             gp = handlers.settle_gun_presets_now()
@@ -3191,6 +3211,20 @@ class Handler(BaseHTTPRequestHandler):
                 text = prepare_wish_login(text, state.now())
             except Exception:
                 logline("   !! event_control overlay failed\n" + traceback.format_exc()[-500:])
+            try:
+                from handlers_impl.index import prepare_adjutant_login
+                text = prepare_adjutant_login(text)
+            except Exception:
+                logline("   !! adjutant overlay failed\n" + traceback.format_exc()[-500:])
+            try:
+                text = handlers.prepare_battlepass_login(text)
+            except Exception:
+                logline("   !! battlepass overlay failed\n" + traceback.format_exc()[-500:])
+            try:
+                from handlers_impl.index import prepare_attendance_login
+                text = prepare_attendance_login(text)
+            except Exception:
+                logline("   !! attendance overlay failed\n" + traceback.format_exc()[-500:])
             body_out = "#" + gfcrypto.encode_json_text(text, sign)
             logline("   -> index 响应 L1 JSON %d 字节（信封 %d 字节）"
                     % (len(text), len(body_out)))
@@ -3211,6 +3245,8 @@ class Handler(BaseHTTPRequestHandler):
                     req_obj = json.loads(plain.decode("utf-8"))
                 except ValueError:
                     req_obj = {}
+            if key in ("Index/modName", "Friend/setIntro"):
+                plain = b""  # 已解析为 req_obj，日志不保留昵称或签名。
             if act == "crashLog":
                 log_crash(plain)
             elif plain and not key.startswith("Index/"):
@@ -3246,13 +3282,59 @@ class Handler(BaseHTTPRequestHandler):
                 logline("   -> 200 gw %s [skip-pv] mode=%s" % (key, mode))
             else:
                 resp = handlers.dispatch(key, uid, req_obj)
-                if key == "Gun/wishGunDevelop" and isinstance(resp, dict) and "_wish_error" in resp:
-                    reason = resp["_wish_error"]
-                    message = {"limit": "该目标已获得，请重新选择定向目标。", "capacity": "人形仓库空间不足。",
-                               "busy": "制造栏位已占用。", "funds": "制造资源或契约不足。",
-                               "event or selection": "请重新选择有效的定向目标。"}.get(reason, "无法制造，请检查活动与栏位。")
-                    logline("Gun/wishGunDevelop rejected: " + reason)
+                if key == "Gun/combineGun" and isinstance(resp, dict) and "_combine_error" in resp:
+                    reason = resp["_combine_error"]
+                    message = {"no-core":"替代核心不足", "full":"人形已满编", "level":"人形等级不足",
+                               "missing-cost":"扩编消耗配置缺失", "materials":"扩编材料已变化"}.get(reason, "扩编失败，请重新选择人形")
                     return self._send(200, "error:1|" + message + "\n", "text/plain")
+                # 506 CheckWWWError：202 提示并释放队列。拒单必须跳过成就、ACK 和成功回调。
+                if isinstance(resp, dict):
+                    if "__raw_text__" in resp and str(resp["__raw_text__"]).startswith("error:"):
+                        raw_out = str(resp["__raw_text__"])
+                        logline("   -> 200 gw %s [raw] resp=%r" % (key, raw_out))
+                        return self._send(200, raw_out, "text/plain")
+                    message = None
+                    if key in ("Gun/eatGun", "Gun/setWishGun", "Gun/wishGunDevelop"):
+                        reason = resp.get("_feed_error" if key == "Gun/eatGun" else "_wish_error")
+                        if reason:
+                            message = {
+                                "invalid-capsule": "增幅胶囊数量无效。", "no-item9": "增幅胶囊不足。",
+                                "no-gun": "请重新选择强化人形。", "no-food": "请选择有效的强化素材。",
+                                "invalid-growth": "无法计算强化上限。",
+                                "limit": "该目标已获得，请重新选择定向目标。", "capacity": "人形仓库空间不足。",
+                                "busy": "制造栏位已占用。", "funds": "制造资源或契约不足。",
+                                "event or selection": "请重新选择有效的定向目标。",
+                            }.get(reason, "无法制造，请检查活动与栏位。")
+                            logline("%s rejected: %s" % (key, reason))
+                    elif key in ("Dorm/giftToGun", "Dorm/giftToSangvis") and resp.get("status") == 0:
+                        # 506 成功回调不查 status，直接扣本地礼物。
+                        message = "赠送失败，请检查目标的好感、经验上限和礼物数量。"
+                    elif key == "Dorm/gasha_draw" and resp.get("num") == 0:
+                        message = "采购币不足或采购池已变化，请确认后再试。"
+                    elif key == "Dorm/gasha_exchange" and not (resp.get("dorm_with_user_id") or resp.get("exchange_skin")):
+                        message = "兑换券不足、装扮已拥有或奖品已变化。"
+                    elif key in ("Mall/quickBuyResource", "Gun/developMultiGun"):
+                        field = "_quick_buy_error" if key == "Mall/quickBuyResource" else "_multi_develop_error"
+                        if field in resp:
+                            reason = resp[field]
+                            message = {
+                                "invalid-gems": "分配的钻石数量无效。", "no-gems": "钻石不足。",
+                                "invalid-costs": "制造资源参数无效。", "slot-range": "制造栏位不足。",
+                                "no-resource": "制造资源不足。", "no-contract": "人形制造契约不足。",
+                                "no-quick-contract": "快速制造契约不足。", "pool": "人形制造失败，请稍后重试。",
+                            }.get(reason, "操作失败，请稍后重试。")
+                    if message:
+                        return self._send(200, "error:202|" + message, "text/plain")
+                # 统一成就后置：必须在成功 handler 已落 L1 后、响应返回客户端前。
+                # 事件增量只由 achievement_system.after_request 的明确路由表决定，
+                # 业务 handler 零散改动不会漏掉 home/任务等下一次快照同步。
+                if resp is not None:
+                    try:
+                        import achievement_system as _ach
+                        _ach.after_request(key, uid, req_obj, resp)
+                    except Exception:
+                        logline("!! achievement after_request failed %s\n%s"
+                                % (key, traceback.format_exc()[-900:]))
             if isinstance(resp, dict) and "__raw_text__" in resp:
                 raw_out = str(resp["__raw_text__"])
                 logline("   -> 200 gw %s [raw] req=%r resp=%r"
